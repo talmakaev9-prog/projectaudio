@@ -1,0 +1,215 @@
+From 2eb0206288be2d30e84fb7130c332ad5300fe893 Mon Sep 17 00:00:00 2001
+From: afk <afk@local>
+Date: Mon, 7 Dec 2026 22:46:00 +0000
+Subject: [PATCH 13/15] Give every YouTube download a square cover
+
+Only M4A and MP3 downloads got a picture; Best and Opus (the default and
+the most common) had none. Every YouTube download now keeps the video
+thumbnail, cropped square like album art, as <video id>.jpg in private
+storage, and the library uses it when the file has no picture of its own.
+M4A and MP3 still get it written into the file too.
+---
+ lib/core/constants.dart                       |  3 +++
+ lib/data/scanner/music_scanner.dart           | 19 ++++++++++++-
+ .../downloads/application/download_queue.dart |  6 +++++
+ lib/features/downloads/domain/ytdlp_args.dart | 27 ++++++++++++++++++-
+ test/data/scanner/music_scanner_test.dart     | 19 +++++++++++++
+ test/features/downloads/ytdlp_args_test.dart  | 15 +++++++++++
+ 6 files changed, 87 insertions(+), 2 deletions(-)
+
+diff --git a/lib/core/constants.dart b/lib/core/constants.dart
+index 8d2edfc..bb683e7 100755
+--- a/lib/core/constants.dart
++++ b/lib/core/constants.dart
+@@ -14,6 +14,9 @@ class AppConstants {
+   static const soundcloudDirName = 'SoundCloud';
+   static const cacheDirName = 'cache';
+ 
++  /// Cover images of YouTube downloads, `<video id>.jpg`, inside the cache.
++  static const youtubeCoversDirName = 'youtube-covers';
++
+   // ---- Supported audio formats ----
+   static const audioExtensions = <String>{
+     '.mp3',
+diff --git a/lib/data/scanner/music_scanner.dart b/lib/data/scanner/music_scanner.dart
+index 4079a54..42ea536 100755
+--- a/lib/data/scanner/music_scanner.dart
++++ b/lib/data/scanner/music_scanner.dart
+@@ -247,8 +247,14 @@ class MusicScanner {
+         p.join((await _storage.cacheDir()).path, 'covers'),
+       );
+       if (!coversDir.existsSync()) coversDir.createSync(recursive: true);
++      final youtubeCovers = p.join(
++        (await _storage.cacheDir()).path,
++        AppConstants.youtubeCoversDirName,
++      );
+       for (final s in parsedByPath.values) {
+-        final coverPath = await _cacheCover(coversDir, s.path);
++        final coverPath =
++            await _cacheCover(coversDir, s.path) ??
++            youtubeCoverFor(s.path, youtubeCovers);
+         if (coverPath != null) {
+           s.metadata = TrackMetadata(
+             title: s.metadata.title,
+@@ -357,6 +363,17 @@ class MusicScanner {
+   }
+ }
+ 
++final _youtubeId = RegExp(r'\[([A-Za-z0-9_-]{11})\](?: \(\d+\))?\.[^.]+$');
++
++/// The cover saved with a YouTube download (`Title [<id>].m4a`), for
++/// formats yt-dlp can't write a picture into (opus, webm).
++String? youtubeCoverFor(String audioPath, String coversDir) {
++  final m = _youtubeId.firstMatch(p.basename(audioPath));
++  if (m == null) return null;
++  final cover = File(p.join(coversDir, '${m.group(1)}.jpg'));
++  return cover.existsSync() ? cover.path : null;
++}
++
+ /// True when any part of [path] below [root] starts with a dot.
+ bool isHiddenUnder(String path, String root) =>
+     p.split(p.relative(path, from: root)).any((part) => part.startsWith('.'));
+diff --git a/lib/features/downloads/application/download_queue.dart b/lib/features/downloads/application/download_queue.dart
+index cc158ef..551d2f0 100755
+--- a/lib/features/downloads/application/download_queue.dart
++++ b/lib/features/downloads/application/download_queue.dart
+@@ -10,6 +10,7 @@ import 'dart:io';
+ import 'package:flutter_riverpod/flutter_riverpod.dart';
+ import 'package:path/path.dart' as p;
+ 
++import '../../../core/constants.dart';
+ import '../../../core/services/background_work.dart';
+ import '../../../core/services/prefs_service.dart';
+ import '../../../main.dart'
+@@ -49,6 +50,9 @@ class DownloadDirs {
+   /// yt-dlp works here (temp files, thumbnails); finished audio is then
+   /// moved to [youtube] / [soundcloud].
+   String stagingFor(String runId) => '$temp/staging/$runId';
++
++  /// YouTube covers (`<id>.jpg`), read by the music scanner.
++  String get youtubeCovers => '$temp/${AppConstants.youtubeCoversDirName}';
+ }
+ 
+ final downloadDirsProvider = FutureProvider<DownloadDirs>((ref) async {
+@@ -381,6 +385,7 @@ class DownloadJob {
+           format: job.format,
+           formatId: job.formatId,
+           wholePlaylist: job.wholePlaylist,
++          coversDir: dirs.youtubeCovers,
+         ),
+       );
+   }
+@@ -1175,6 +1180,7 @@ class DownloadQueueNotifier extends Notifier<List<DownloadJob>> {
+               format: job.format,
+               wholePlaylist: false,
+               filenamePrefix: '${'$n'.padLeft(width, '0')} - ',
++              coversDir: dirs.youtubeCovers,
+             ),
+             dirs: dirs,
+             // Staging already contains "<folder>/…": move relative to the
+diff --git a/lib/features/downloads/domain/ytdlp_args.dart b/lib/features/downloads/domain/ytdlp_args.dart
+index dacecb0..74a64cf 100755
+--- a/lib/features/downloads/domain/ytdlp_args.dart
++++ b/lib/features/downloads/domain/ytdlp_args.dart
+@@ -77,6 +77,7 @@ class YtDlpArgs {
+     String? formatId,
+     bool wholePlaylist = false,
+     String filenamePrefix = '',
++    String? coversDir,
+   }) {
+     final selector =
+         formatId ??
+@@ -112,11 +113,35 @@ class YtDlpArgs {
+       '-x',
+       ...convert,
+       '--embed-metadata',
+-      if (embedThumb) ...['--embed-thumbnail', '--convert-thumbnails', 'jpg'],
++      ...coverArgs(coversDir: coversDir, embed: embedThumb),
+       if (!wholePlaylist) '--no-playlist' else '--yes-playlist',
+     ];
+   }
+ 
++  /// ffmpeg options for the thumbnail: a centred square crop (album art
++  /// shape; art tracks are a square picture inside a 16:9 frame), JPEG.
++  static const squareCoverPpa =
++      'ThumbnailsConvertor+ffmpeg_o:-c:v mjpeg -qmin 1 -qscale:v 1 '
++      '-vf crop="\'if(gt(ih,iw),iw,ih)\':\'if(gt(iw,ih),ih,iw)\'"';
++
++  /// The video thumbnail as a square JPEG cover: kept in [coversDir] as
++  /// `<id>.jpg` (every format; the library shows it) and, when [embed],
++  /// also written into the file (mp3 / m4a: ffmpeg can do those alone).
++  static List<String> coverArgs({String? coversDir, required bool embed}) => [
++    if (coversDir != null) ...[
++      '--write-thumbnail',
++      '-o',
++      'thumbnail:$coversDir/%(id)s.%(ext)s',
++    ],
++    if (coversDir != null || embed) ...[
++      '--convert-thumbnails',
++      'jpg',
++      '--ppa',
++      squareCoverPpa,
++    ],
++    if (embed) '--embed-thumbnail',
++  ];
++
+   // --------------------------------------------------------------- SoundCloud
+ 
+   /// True for `soundcloud.com/<user>` (one path segment, not a reserved page).
+diff --git a/test/data/scanner/music_scanner_test.dart b/test/data/scanner/music_scanner_test.dart
+index 906b83e..6977cc9 100755
+--- a/test/data/scanner/music_scanner_test.dart
++++ b/test/data/scanner/music_scanner_test.dart
+@@ -511,4 +511,23 @@ void main() {
+       expect(coversDir.listSync().length, 1);
+     });
+   });
++
++  group('YouTube covers', () {
++    test('found by the video id in the file name', () async {
++      final dir = await Directory.systemTemp.createTemp('pa_ytcovers');
++      addTearDown(() => dir.delete(recursive: true));
++      File(p.join(dir.path, 'dQw4w9WgXcQ.jpg')).writeAsBytesSync([1]);
++
++      expect(
++        youtubeCoverFor('/m/Song [dQw4w9WgXcQ].opus', dir.path),
++        p.join(dir.path, 'dQw4w9WgXcQ.jpg'),
++      );
++      expect(
++        youtubeCoverFor('/m/Song [dQw4w9WgXcQ] (1).webm', dir.path),
++        p.join(dir.path, 'dQw4w9WgXcQ.jpg'),
++      );
++      expect(youtubeCoverFor('/m/Song [aaaaaaaaaaa].opus', dir.path), isNull);
++      expect(youtubeCoverFor('/m/Plain song.mp3', dir.path), isNull);
++    });
++  });
+ }
+diff --git a/test/features/downloads/ytdlp_args_test.dart b/test/features/downloads/ytdlp_args_test.dart
+index c2aea06..7620281 100755
+--- a/test/features/downloads/ytdlp_args_test.dart
++++ b/test/features/downloads/ytdlp_args_test.dart
+@@ -112,6 +112,21 @@ void main() {
+       expect(valueOf(a, '--audio-format'), 'm4a');
+     });
+ 
++    test('cover kept as <id>.jpg for every format', () {
++      for (final f in AudioFormatChoice.values) {
++        final a = YtDlpArgs.youtube(
++          outputDir: '/data/YouTube',
++          printFile: '/tmp/p',
++          format: f,
++          coversDir: '/cache/covers',
++        );
++        expect(a, contains('--write-thumbnail'));
++        expect(a, contains('thumbnail:/cache/covers/%(id)s.%(ext)s'));
++        expect(valueOf(a, '--convert-thumbnails'), 'jpg');
++        expect(valueOf(a, '-o'), startsWith('/data/YouTube/'));
++      }
++    });
++
+     test('opus skips thumbnail embedding (needs mutagen)', () {
+       final a = yt(AudioFormatChoice.opus);
+       expect(valueOf(a, '--audio-format'), 'opus');
+-- 
+2.34.1
+

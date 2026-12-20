@@ -1,0 +1,180 @@
+From 941f40dba188cee625215b1af64e3b6c54bf87a3 Mon Sep 17 00:00:00 2001
+From: afk <afk@local>
+Date: Mon, 7 Dec 2026 22:31:48 +0000
+Subject: [PATCH 05/12] Add "End of episode" / "End of track" to the sleep
+ timer
+
+The sleep timer only counted minutes, so a podcast stopped mid-sentence or
+ran on into the next episode. The new option pauses when the current item
+ends and leaves it at the start. The end of an item is now handled once,
+not again when it is paused while finished.
+---
+ lib/data/audio/audio_playback_handler.dart    | 22 ++++++++++-
+ .../presentation/now_playing_screen.dart      | 38 +++++++++++++++----
+ 2 files changed, 52 insertions(+), 8 deletions(-)
+
+diff --git a/lib/data/audio/audio_playback_handler.dart b/lib/data/audio/audio_playback_handler.dart
+index fe85662..4e49376 100755
+--- a/lib/data/audio/audio_playback_handler.dart
++++ b/lib/data/audio/audio_playback_handler.dart
+@@ -230,9 +230,12 @@ class AudioPlaybackHandler extends BaseAudioHandler
+   void _bindPlayer() {
+     _playerStateSub = _player.playerStateStream.listen((state) {
+       final processing = state.processingState;
+-      if (processing == ProcessingState.completed) {
++      // Only on reaching the end: a pause while completed emits again.
++      if (processing == ProcessingState.completed &&
++          _lastProcessing != ProcessingState.completed) {
+         unawaited(_onCompleted());
+       }
++      _lastProcessing = processing;
+       playbackState.add(
+         playbackState.value.copyWith(
+           playing: state.playing,
+@@ -301,6 +304,7 @@ class AudioPlaybackHandler extends BaseAudioHandler
+   }
+ 
+   int _lastSavedPosMs = -1;
++  ProcessingState? _lastProcessing;
+   int _lastEpisodeMinute = -1;
+ 
+   Future<void> _savePosition(String key, int ms) async {
+@@ -643,6 +647,12 @@ class AudioPlaybackHandler extends BaseAudioHandler
+     }
+     final finished = current;
+     if (finished != null) await _resetFinished(finished);
++    if (sleepAtEndOfItem) {
++      sleepAtEndOfItem = false;
++      await _player.pause();
++      await _player.seek(Duration.zero);
++      return;
++    }
+     switch (repeatMode) {
+       case RepeatMode.one:
+         await _player.seek(Duration.zero);
+@@ -821,6 +831,7 @@ class AudioPlaybackHandler extends BaseAudioHandler
+ 
+   void startSleepTimer(Duration duration) {
+     _sleepTimer?.cancel();
++    sleepAtEndOfItem = false;
+     final endsAt = DateTime.now().add(duration).millisecondsSinceEpoch;
+     sleepTimerEndsAt = DateTime.now().add(duration);
+     _sleepTimer = Timer(duration, () async {
+@@ -831,9 +842,18 @@ class AudioPlaybackHandler extends BaseAudioHandler
+     unawaited(_prefs.setInt(PrefsService.kSleepTimerEndsAt, endsAt));
+   }
+ 
++  /// Sleep timer option: pause when the current track or episode ends.
++  bool sleepAtEndOfItem = false;
++
++  void sleepAtEnd() {
++    cancelSleepTimer();
++    sleepAtEndOfItem = true;
++  }
++
+   void cancelSleepTimer() {
+     _sleepTimer?.cancel();
+     sleepTimerEndsAt = null;
++    sleepAtEndOfItem = false;
+     unawaited(_prefs.remove(PrefsService.kSleepTimerEndsAt));
+   }
+ 
+diff --git a/lib/features/player/presentation/now_playing_screen.dart b/lib/features/player/presentation/now_playing_screen.dart
+index b522935..65fab92 100755
+--- a/lib/features/player/presentation/now_playing_screen.dart
++++ b/lib/features/player/presentation/now_playing_screen.dart
+@@ -14,6 +14,7 @@ import '../../../core/share/share_content.dart';
+ import '../../../core/ui/common.dart';
+ import '../../../core/ui/share_feedback.dart';
+ import '../../../data/audio/audio_playback_handler.dart';
++import '../../../data/audio/playback_source.dart';
+ import '../../../main.dart' show audioHandlerProvider;
+ import '../application/player_providers.dart';
+ import 'live_player_view.dart';
+@@ -171,8 +172,16 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen> {
+     }
+   }
+ 
++  /// "End of episode" / "End of track" for the current item.
++  String get _endOfItemLabel =>
++      _handler.current?.kind == PlaybackKind.episode
++      ? 'End of episode'
++      : 'End of track';
++
+   Future<void> _pickSleepTimer() async {
+     const minutes = [5, 15, 30, 45, 60, 90, 120];
++    const endOfItem = -1;
++    final canEndOfItem = !(_handler.current?.isLive ?? true);
+     final picked = await showModalBottomSheet<int>(
+       context: context,
+       showDragHandle: true,
+@@ -180,12 +189,19 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen> {
+         child: ListView(
+           shrinkWrap: true,
+           children: [
+-            if (_handler.sleepTimerEndsAt != null)
++            if (_handler.sleepTimerEndsAt != null ||
++                _handler.sleepAtEndOfItem)
+               ListTile(
+                 leading: const Icon(Icons.timer_off),
+                 title: const Text('Turn off sleep timer'),
+                 onTap: () => Navigator.pop(ctx, 0),
+               ),
++            if (canEndOfItem)
++              ListTile(
++                leading: const Icon(Icons.last_page),
++                title: Text(_endOfItemLabel),
++                onTap: () => Navigator.pop(ctx, endOfItem),
++              ),
+             for (final m in minutes)
+               ListTile(
+                 leading: const Icon(Icons.bedtime_outlined),
+@@ -203,15 +219,20 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen> {
+     if (picked == null) return;
+     if (picked == 0) {
+       _handler.cancelSleepTimer();
++    } else if (picked == endOfItem) {
++      _handler.sleepAtEnd();
+     } else {
+       _handler.startSleepTimer(Duration(minutes: picked));
+     }
+     if (!mounted) return;
+     setState(() {});
+-    showSnack(
+-      context,
+-      picked == 0 ? 'Sleep timer off' : 'Pausing in $picked minutes',
+-    );
++    showSnack(context, switch (picked) {
++      0 => 'Sleep timer off',
++      endOfItem => _handler.current?.kind == PlaybackKind.episode
++          ? 'Pausing at the end of this episode'
++          : 'Pausing at the end of this track',
++      _ => 'Pausing in $picked minutes',
++    });
+   }
+ 
+   void _showQueue() {
+@@ -296,7 +317,8 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen> {
+         state?.processingState == ProcessingState.buffering;
+     final seekable = duration != null && duration.inMilliseconds > 0;
+     final repeat = _handler.repeatMode;
+-    final sleepOn = _handler.sleepTimerEndsAt != null;
++    final sleepOn =
++        _handler.sleepTimerEndsAt != null || _handler.sleepAtEndOfItem;
+ 
+     final total = duration ?? Duration.zero;
+     final maxMs = seekable ? total.inMilliseconds.toDouble() : 1.0;
+@@ -467,7 +489,9 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen> {
+                             sleepOn ? Icons.bedtime : Icons.bedtime_outlined,
+                           ),
+                           label: Text(
+-                            sleepOn
++                            _handler.sleepAtEndOfItem
++                                ? _endOfItemLabel
++                                : sleepOn
+                                 ? 'Until ${TimeOfDay.fromDateTime(_handler.sleepTimerEndsAt!).format(context)}'
+                                 : 'Sleep timer',
+                           ),
+-- 
+2.34.1
+

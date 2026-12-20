@@ -1,0 +1,185 @@
+From b0b9b1bbb22576a1d10e5993e103a193b4875d79 Mon Sep 17 00:00:00 2001
+From: afk <afk@local>
+Date: Mon, 7 Dec 2026 22:34:10 +0000
+Subject: [PATCH 08/12] Show recently played stations in My radio
+
+A station played from Browse or Radiko without starring it was gone once
+you left the list. My radio now ends with the last 8 stations you played
+(favorites and your own streams aside), with a star to keep one.
+---
+ lib/data/repositories/station_repository.dart | 14 ++++++++
+ .../radio/application/radio_providers.dart    |  4 +++
+ .../radio/presentation/radio_tab.dart         | 30 ++++++++++++++---
+ test/repositories_test.dart                   | 33 +++++++++++++++++++
+ 4 files changed, 77 insertions(+), 4 deletions(-)
+
+diff --git a/lib/data/repositories/station_repository.dart b/lib/data/repositories/station_repository.dart
+index aa95a03..de9f0b5 100755
+--- a/lib/data/repositories/station_repository.dart
++++ b/lib/data/repositories/station_repository.dart
+@@ -121,6 +121,20 @@ class StationRepository {
+             ..orderBy([(s) => OrderingTerm.asc(s.name)]))
+           .get();
+ 
++  /// Stations you played lately that aren't favorites or your own,
++  /// most recent first.
++  Stream<List<Station>> watchRecentlyPlayed({int limit = 8}) =>
++      (_db.select(_db.stations)
++            ..where(
++              (s) =>
++                  s.lastPlayedMs.isNotNull() &
++                  s.favorite.equals(false) &
++                  s.source.equals('custom').not(),
++            )
++            ..orderBy([(s) => OrderingTerm.desc(s.lastPlayedMs)])
++            ..limit(limit))
++          .watch();
++
+   Stream<List<Station>> watchByTag(String tag) {
+     final q = '%${tag.toLowerCase()}%';
+     return (_db.select(_db.stations)
+diff --git a/lib/features/radio/application/radio_providers.dart b/lib/features/radio/application/radio_providers.dart
+index ed1867a..2b2faee 100755
+--- a/lib/features/radio/application/radio_providers.dart
++++ b/lib/features/radio/application/radio_providers.dart
+@@ -175,6 +175,10 @@ final customStationsProvider = StreamProvider<List<Station>>(
+   (ref) => ref.watch(stationRepositoryProvider).watchAll(source: sourceCustom),
+ );
+ 
++final recentStationsProvider = StreamProvider<List<Station>>(
++  (ref) => ref.watch(stationRepositoryProvider).watchRecentlyPlayed(),
++);
++
+ class StreamUrlException implements Exception {
+   const StreamUrlException(this.message);
+   final String message;
+diff --git a/lib/features/radio/presentation/radio_tab.dart b/lib/features/radio/presentation/radio_tab.dart
+index a8f2d60..73cdd82 100755
+--- a/lib/features/radio/presentation/radio_tab.dart
++++ b/lib/features/radio/presentation/radio_tab.dart
+@@ -96,13 +96,18 @@ class _FavoritesView extends ConsumerWidget {
+   Widget build(BuildContext context, WidgetRef ref) {
+     final favs = ref.watch(favoriteStationsProvider).valueOrNull;
+     final mine = ref.watch(customStationsProvider).valueOrNull;
++    final recent = ref.watch(recentStationsProvider).valueOrNull ?? const [];
+     final radiko = ref.watch(radikoApiProvider);
+     if (favs == null || mine == null) return centeredSpinner;
+     final otherFavs = favs.where((s) => s.source != sourceCustom).toList();
+     // Next / Previous in the player follow this on-screen order.
+     final ordered = [...mine, ...otherFavs];
+ 
+-    Widget tile(Station s, {required bool custom}) {
++    Widget tile(
++      Station s, {
++      required bool custom,
++      List<Station>? playList,
++    }) {
+       final isRadiko = s.source == sourceRadiko;
+       final playing = _isCurrentStation(
+         ref,
+@@ -143,7 +148,9 @@ class _FavoritesView extends ConsumerWidget {
+         ),
+         onTap: () => _run(
+           context,
+-          () => ref.read(radioActionsProvider).playSavedList(ordered, s),
++          () => ref
++              .read(radioActionsProvider)
++              .playSavedList(playList ?? ordered, s),
+         ),
+         onLongPress: () => _showStationInfo(context, s),
+         trailing: custom
+@@ -169,16 +176,24 @@ class _FavoritesView extends ConsumerWidget {
+                   ),
+                 ],
+               )
+-            : IconButton(
++            : s.favorite
++            ? IconButton(
+                 tooltip: 'Remove from favorites',
+                 icon: const Icon(Icons.star),
+                 color: Colors.amber,
+                 onPressed: () => ref.read(radioActionsProvider).unfavorite(s),
++              )
++            : IconButton(
++                tooltip: 'Favorite',
++                icon: const Icon(Icons.star_outline),
++                onPressed: () => ref
++                    .read(stationRepositoryProvider)
++                    .setFavorite(s.id, true),
+               ),
+       );
+     }
+ 
+-    if (ordered.isEmpty) {
++    if (ordered.isEmpty && recent.isEmpty) {
+       return EmptyState(
+         icon: Icons.star_outline,
+         title: 'Your radio',
+@@ -215,6 +230,13 @@ class _FavoritesView extends ConsumerWidget {
+             ),
+             for (final s in otherFavs) tile(s, custom: false),
+           ],
++          if (recent.isNotEmpty) ...[
++            Padding(
++              padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
++              child: Text('Recently played', style: header),
++            ),
++            for (final s in recent) tile(s, custom: false, playList: recent),
++          ],
+         ],
+       ),
+     );
+diff --git a/test/repositories_test.dart b/test/repositories_test.dart
+index 43782e4..578fb77 100755
+--- a/test/repositories_test.dart
++++ b/test/repositories_test.dart
+@@ -3,6 +3,7 @@ library;
+ 
+ import 'dart:io';
+ 
++import 'package:drift/drift.dart' show Value;
+ import 'package:drift/native.dart';
+ import 'package:flutter_test/flutter_test.dart';
+ import 'package:projectaudio/data/db/app_database.dart';
+@@ -146,6 +147,38 @@ void main() {
+       expect(all.single.bitrate, 192);
+     });
+ 
++    test('recently played leaves out favorites and own stations', () async {
++      Future<int> played(
++        String uuid,
++        int ms, {
++        String source = 'radiko',
++      }) async {
++        final id = await stations.upsertStation(
++          source: source,
++          stationUuid: uuid,
++          name: uuid,
++        );
++        await (db.update(db.stations)..where((s) => s.id.equals(id))).write(
++          StationsCompanion(lastPlayedMs: Value(ms)),
++        );
++        return id;
++      }
++
++      await played('older', 1000);
++      await played('newer', 2000);
++      final fav = await played('fav', 3000);
++      await stations.setFavorite(fav, true);
++      await played('mine', 4000, source: 'custom');
++      await stations.upsertStation(
++        source: 'radiko',
++        stationUuid: 'never',
++        name: 'never',
++      );
++
++      final recent = await stations.watchRecentlyPlayed().first;
++      expect(recent.map((s) => s.name), ['newer', 'older']);
++    });
++
+     test('favorites toggle + watch', () async {
+       final id = await stations.upsertStation(
+         source: 'radiko',
+-- 
+2.34.1
+

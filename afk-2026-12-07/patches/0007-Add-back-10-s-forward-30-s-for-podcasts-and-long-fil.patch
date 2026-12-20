@@ -1,0 +1,75 @@
+From 9056d42c03c2a21e8ea2c48a22d85de19514eeaf Mon Sep 17 00:00:00 2001
+From: afk <afk@local>
+Date: Mon, 7 Dec 2026 22:33:18 +0000
+Subject: [PATCH 07/12] Add back 10 s / forward 30 s for podcasts and long
+ files
+
+Finding your place in an episode meant dragging the seek bar. Now Playing
+shows replay-10 and forward-30 buttons for episodes and files of 20 minutes
+or more, and the media session's rewind / fast-forward (headset, car) now
+do the same skips instead of nothing.
+---
+ lib/data/audio/audio_playback_handler.dart     | 17 +++++++++++++++++
+ .../presentation/now_playing_screen.dart       | 18 ++++++++++++++++++
+ 2 files changed, 35 insertions(+)
+
+diff --git a/lib/data/audio/audio_playback_handler.dart b/lib/data/audio/audio_playback_handler.dart
+index 4e49376..6270db4 100755
+--- a/lib/data/audio/audio_playback_handler.dart
++++ b/lib/data/audio/audio_playback_handler.dart
+@@ -718,6 +718,23 @@ class AudioPlaybackHandler extends BaseAudioHandler
+   @override
+   Future<void> seek(Duration position) => _player.seek(position);
+ 
++  /// Back 10 s (Now Playing, and rewind buttons on headsets and in cars).
++  @override
++  Future<void> rewind() => _seekBy(const Duration(seconds: -10));
++
++  /// Forward 30 s.
++  @override
++  Future<void> fastForward() => _seekBy(const Duration(seconds: 30));
++
++  Future<void> _seekBy(Duration offset) async {
++    if (current?.isLive ?? true) return;
++    final duration = _player.duration;
++    var target = _player.position + offset;
++    if (target < Duration.zero) target = Duration.zero;
++    if (duration != null && target > duration) target = duration;
++    await _player.seek(target);
++  }
++
+   @override
+   Future<void> skipToNext() => _skip(forward: true);
+ 
+diff --git a/lib/features/player/presentation/now_playing_screen.dart b/lib/features/player/presentation/now_playing_screen.dart
+index 65fab92..2c16788 100755
+--- a/lib/features/player/presentation/now_playing_screen.dart
++++ b/lib/features/player/presentation/now_playing_screen.dart
+@@ -403,6 +403,24 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen> {
+                           ],
+                         ),
+                       ),
++                      if (item.extras?['kind'] == 'episode' ||
++                          total >= const Duration(minutes: 20))
++                        Row(
++                          mainAxisAlignment: MainAxisAlignment.center,
++                          children: [
++                            IconButton(
++                              tooltip: 'Back 10 seconds',
++                              icon: const Icon(Icons.replay_10),
++                              onPressed: _handler.rewind,
++                            ),
++                            const SizedBox(width: 32),
++                            IconButton(
++                              tooltip: 'Forward 30 seconds',
++                              icon: const Icon(Icons.forward_30),
++                              onPressed: _handler.fastForward,
++                            ),
++                          ],
++                        ),
+                     ],
+                     const SizedBox(height: 8),
+                     Row(
+-- 
+2.34.1
+

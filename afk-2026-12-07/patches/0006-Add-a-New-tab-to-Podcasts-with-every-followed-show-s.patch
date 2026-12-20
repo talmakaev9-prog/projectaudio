@@ -1,0 +1,253 @@
+From 5763083eacf211c9fa66a307b66a33d0a9451181 Mon Sep 17 00:00:00 2001
+From: afk <afk@local>
+Date: Mon, 7 Dec 2026 22:32:41 +0000
+Subject: [PATCH 06/12] Add a New tab to Podcasts with every followed show's
+ latest episodes
+
+New episodes could only be found by opening each show and refreshing it.
+The New tab lists unplayed episodes of followed shows, newest first; pull
+down to check every show at once.
+---
+ lib/data/repositories/podcast_repository.dart | 20 ++++++
+ .../application/podcast_providers.dart        |  4 ++
+ .../podcasts/data/podcast_service.dart        | 13 ++++
+ .../podcasts/presentation/podcasts_tab.dart   | 68 +++++++++++++++++--
+ test/repositories_test.dart                   | 39 +++++++++++
+ 5 files changed, 138 insertions(+), 6 deletions(-)
+
+diff --git a/lib/data/repositories/podcast_repository.dart b/lib/data/repositories/podcast_repository.dart
+index e7637be..9ea88ef 100755
+--- a/lib/data/repositories/podcast_repository.dart
++++ b/lib/data/repositories/podcast_repository.dart
+@@ -165,6 +165,26 @@ class PodcastRepository {
+     return rows;
+   }
+ 
++  /// Unplayed episodes of the shows you follow, newest first.
++  Stream<List<Episode>> watchNewEpisodes({int limit = 100}) {
++    final query =
++        _db.select(_db.episodes).join([
++            innerJoin(
++              _db.podcasts,
++              _db.podcasts.id.equalsExp(_db.episodes.podcastId),
++            ),
++          ])
++          ..where(
++            _db.podcasts.subscribedMs.isBiggerThanValue(0) &
++                _db.episodes.completed.equals(false),
++          )
++          ..orderBy([OrderingTerm.desc(_db.episodes.publishMs)])
++          ..limit(limit);
++    return query.watch().map(
++      (rows) => rows.map((r) => r.readTable(_db.episodes)).toList(),
++    );
++  }
++
+   Stream<List<Episode>> watchDownloaded() =>
+       (_db.select(_db.episodes)
+             ..where(
+diff --git a/lib/features/podcasts/application/podcast_providers.dart b/lib/features/podcasts/application/podcast_providers.dart
+index d8a2c52..17e91ef 100755
+--- a/lib/features/podcasts/application/podcast_providers.dart
++++ b/lib/features/podcasts/application/podcast_providers.dart
+@@ -33,6 +33,10 @@ final episodesProvider = StreamProvider.family<List<Episode>, int>(
+   (ref, id) => ref.watch(podcastRepositoryProvider).watchEpisodes(id),
+ );
+ 
++final newEpisodesProvider = StreamProvider<List<Episode>>(
++  (ref) => ref.watch(podcastRepositoryProvider).watchNewEpisodes(),
++);
++
+ final downloadedEpisodesProvider = StreamProvider<List<Episode>>(
+   (ref) => ref.watch(podcastRepositoryProvider).watchDownloaded(),
+ );
+diff --git a/lib/features/podcasts/data/podcast_service.dart b/lib/features/podcasts/data/podcast_service.dart
+index 2fd57c6..86bc451 100755
+--- a/lib/features/podcasts/data/podcast_service.dart
++++ b/lib/features/podcasts/data/podcast_service.dart
+@@ -172,5 +172,18 @@ class PodcastService {
+     return _repo.upsertEpisodes(podcastId, feed.episodes);
+   }
+ 
++  /// Re-fetches every followed show at once. A show that can't be fetched
++  /// is counted in `failed` and doesn't stop the others.
++  Future<({int added, int failed})> refreshAll() async {
++    final results = await Future.wait([
++      for (final show in await _repo.subscriptions())
++        refresh(show.id).then<int?>((n) => n, onError: (Object _) => null),
++    ]);
++    return (
++      added: results.whereType<int>().fold(0, (a, b) => a + b),
++      failed: results.where((n) => n == null).length,
++    );
++  }
++
+   void close() => _http.close();
+ }
+diff --git a/lib/features/podcasts/presentation/podcasts_tab.dart b/lib/features/podcasts/presentation/podcasts_tab.dart
+index c2a1bf6..1bc147f 100755
+--- a/lib/features/podcasts/presentation/podcasts_tab.dart
++++ b/lib/features/podcasts/presentation/podcasts_tab.dart
+@@ -1,4 +1,5 @@
+-/// Podcasts: your shows, downloaded episodes, discovery and add-by-RSS.
++/// Podcasts: your shows, new episodes, downloaded episodes, discovery and
++/// add-by-RSS.
+ library;
+ 
+ import 'package:flutter/material.dart';
+@@ -30,7 +31,7 @@ class PodcastsTab extends ConsumerWidget {
+   @override
+   Widget build(BuildContext context, WidgetRef ref) {
+     return DefaultTabController(
+-      length: 2,
++      length: 3,
+       child: Scaffold(
+         appBar: AppBar(
+           title: const Text('Podcasts'),
+@@ -53,11 +54,14 @@ class PodcastsTab extends ConsumerWidget {
+           bottom: const TabBar(
+             tabs: [
+               Tab(text: 'My shows'),
++              Tab(text: 'New'),
+               Tab(text: 'Downloaded'),
+             ],
+           ),
+         ),
+-        body: const TabBarView(children: [_ShowsView(), _DownloadedView()]),
++        body: const TabBarView(
++          children: [_ShowsView(), _NewView(), _DownloadedView()],
++        ),
+       ),
+     );
+   }
+@@ -138,6 +142,58 @@ class _ShowsView extends ConsumerWidget {
+   }
+ }
+ 
++/// Unplayed episodes of every followed show, newest first. Pull down to
++/// check all shows for new episodes.
++class _NewView extends ConsumerWidget {
++  const _NewView();
++
++  Future<void> _refreshAll(BuildContext context, WidgetRef ref) async {
++    final result = await ref.read(podcastServiceProvider).refreshAll();
++    if (!context.mounted) return;
++    final added = switch (result.added) {
++      0 => 'No new episodes',
++      1 => '1 new episode',
++      final n => '$n new episodes',
++    };
++    final failed = switch (result.failed) {
++      0 => null,
++      1 => "1 show couldn't be checked",
++      final n => "$n shows couldn't be checked",
++    };
++    showSnack(context, failed == null ? added : '$added · $failed');
++  }
++
++  @override
++  Widget build(BuildContext context, WidgetRef ref) {
++    final episodes = ref.watch(newEpisodesProvider);
++    return episodes.when(
++      loading: () => centeredSpinner,
++      error: (e, _) => ErrorState(message: '$e'),
++      data: (eps) {
++        if (eps.isEmpty) {
++          return EmptyState(
++            icon: Icons.new_releases_outlined,
++            title: 'Nothing new',
++            message:
++                'Unplayed episodes of the shows you follow appear here, '
++                'newest first.',
++            actionLabel: 'Check for new episodes',
++            onAction: () => _refreshAll(context, ref),
++          );
++        }
++        return RefreshIndicator(
++          onRefresh: () => _refreshAll(context, ref),
++          child: ListView.builder(
++            physics: const AlwaysScrollableScrollPhysics(),
++            itemCount: eps.length,
++            itemBuilder: (context, i) => _ShowEpisodeTile(episode: eps[i]),
++          ),
++        );
++      },
++    );
++  }
++}
++
+ class _DownloadedView extends ConsumerWidget {
+   const _DownloadedView();
+ 
+@@ -157,15 +213,15 @@ class _DownloadedView extends ConsumerWidget {
+         }
+         return ListView.builder(
+           itemCount: eps.length,
+-          itemBuilder: (context, i) => _DownloadedTile(episode: eps[i]),
++          itemBuilder: (context, i) => _ShowEpisodeTile(episode: eps[i]),
+         );
+       },
+     );
+   }
+ }
+ 
+-class _DownloadedTile extends ConsumerWidget {
+-  const _DownloadedTile({required this.episode});
++class _ShowEpisodeTile extends ConsumerWidget {
++  const _ShowEpisodeTile({required this.episode});
+   final Episode episode;
+ 
+   @override
+diff --git a/test/repositories_test.dart b/test/repositories_test.dart
+index 440f3e8..43782e4 100755
+--- a/test/repositories_test.dart
++++ b/test/repositories_test.dart
+@@ -227,6 +227,45 @@ void main() {
+       expect(e!.completed, isTrue);
+     });
+ 
++    test('new episodes: unplayed, followed shows only, newest first',
++        () async {
++      final followed = await podcasts.upsertPodcast(feedUrl: 'https://a');
++      final preview = await podcasts.upsertPodcast(
++        feedUrl: 'https://b',
++        subscribe: false,
++      );
++      await podcasts.upsertEpisodes(followed, [
++        const EpisodeData(
++          guid: 'old',
++          title: 'Old',
++          enclosureUrl: 'u',
++          publishMs: 1000,
++        ),
++        const EpisodeData(
++          guid: 'new',
++          title: 'New',
++          enclosureUrl: 'u',
++          publishMs: 2000,
++        ),
++        const EpisodeData(
++          guid: 'played',
++          title: 'Played',
++          enclosureUrl: 'u',
++          publishMs: 3000,
++        ),
++      ]);
++      await podcasts.upsertEpisodes(preview, [
++        const EpisodeData(guid: 'p', title: 'Preview', enclosureUrl: 'u'),
++      ]);
++      final played = (await podcasts.episodes(
++        followed,
++      )).firstWhere((e) => e.guid == 'played');
++      await podcasts.setPosition(played.id, 0, completed: true);
++
++      final list = await podcasts.watchNewEpisodes().first;
++      expect(list.map((e) => e.title), ['New', 'Old']);
++    });
++
+     test('delete podcast cascades episodes', () async {
+       final pid = await podcasts.upsertPodcast(feedUrl: 'https://f2');
+       await podcasts.upsertEpisodes(pid, [
+-- 
+2.34.1
+

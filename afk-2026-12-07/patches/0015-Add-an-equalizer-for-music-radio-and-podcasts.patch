@@ -1,0 +1,896 @@
+From d66c77bdc5912a2eb234a2cdb054f9b1807dc4b8 Mon Sep 17 00:00:00 2001
+From: afk <afk@local>
+Date: Mon, 7 Dec 2026 22:51:02 +0000
+Subject: [PATCH 15/15] Add an equalizer for music, radio and podcasts
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+There was no way to shape the sound. The player now runs through
+Android's equalizer and loudness enhancer, with an Equalizer screen
+(Now Playing, the live radio player and Settings → Sound): on/off, ten
+presets that fit whatever bands the phone has, a slider per band, and a
+loudness boost for quiet podcasts and radio. One setting for everything
+by default; turn that off for separate music, radio and podcast settings
+that switch with what is playing.
+---
+ lib/core/services/prefs_service.dart          |   1 +
+ lib/data/audio/equalizer.dart                 | 378 ++++++++++++++++++
+ .../player/presentation/equalizer_screen.dart | 238 +++++++++++
+ .../player/presentation/live_player_view.dart |   7 +
+ .../presentation/now_playing_screen.dart      |   8 +
+ lib/features/settings/settings_tab.dart       |  11 +
+ lib/main.dart                                 |  23 +-
+ test/data/audio/equalizer_test.dart           |  70 ++++
+ 8 files changed, 735 insertions(+), 1 deletion(-)
+ create mode 100644 lib/data/audio/equalizer.dart
+ create mode 100644 lib/features/player/presentation/equalizer_screen.dart
+ create mode 100644 test/data/audio/equalizer_test.dart
+
+diff --git a/lib/core/services/prefs_service.dart b/lib/core/services/prefs_service.dart
+index 5b859a9..0e2c60a 100755
+--- a/lib/core/services/prefs_service.dart
++++ b/lib/core/services/prefs_service.dart
+@@ -23,6 +23,7 @@ class PrefsService {
+   static const kQueueKeys = 'queue_keys'; // playback-source keys
+   static const kQueueIndex = 'queue_index';
+   static const kLastPlaylistId = 'last_playlist_id';
++  static const kEqualizer = 'equalizer'; // json, see EqualizerController
+ 
+   /// Set once the device Music/Download folders were added to the scan list
+   /// (so a folder the user removes is not re-added on the next scan).
+diff --git a/lib/data/audio/equalizer.dart b/lib/data/audio/equalizer.dart
+new file mode 100644
+index 0000000..842e5e6
+--- /dev/null
++++ b/lib/data/audio/equalizer.dart
+@@ -0,0 +1,378 @@
++/// Equalizer and loudness boost for everything the app plays (Android's
++/// audio effects through just_audio). Settings are one for everything, or
++/// one each for music, radio and podcasts, switched by what is playing.
++library;
++
++import 'dart:async';
++import 'dart:convert';
++import 'dart:math' as math;
++
++import 'package:audio_service/audio_service.dart';
++import 'package:flutter/foundation.dart';
++import 'package:just_audio/just_audio.dart';
++
++import '../../core/services/prefs_service.dart';
++
++/// What a setting applies to.
++enum EqTarget {
++  music('Music'),
++  radio('Radio'),
++  podcasts('Podcasts');
++
++  const EqTarget(this.label);
++  final String label;
++
++  /// From the player's MediaItem `kind` extra (track / station / episode).
++  static EqTarget fromKind(Object? kind) => switch (kind) {
++    'station' => EqTarget.radio,
++    'episode' => EqTarget.podcasts,
++    _ => EqTarget.music,
++  };
++}
++
++/// A preset as a curve of (frequency Hz, gain dB) points, so it fits
++/// whatever bands the phone's equalizer has.
++class EqPreset {
++  const EqPreset(this.id, this.label, this.points);
++
++  final String id;
++  final String label;
++  final List<(double, double)> points;
++
++  /// Gain at [hz], interpolated on a log-frequency scale.
++  double gainAt(double hz) {
++    if (points.isEmpty) return 0;
++    if (hz <= points.first.$1) return points.first.$2;
++    if (hz >= points.last.$1) return points.last.$2;
++    for (var i = 1; i < points.length; i++) {
++      final (f1, g1) = points[i];
++      if (hz > f1) continue;
++      final (f0, g0) = points[i - 1];
++      final t = (math.log(hz) - math.log(f0)) / (math.log(f1) - math.log(f0));
++      return g0 + (g1 - g0) * t;
++    }
++    return points.last.$2;
++  }
++
++  static const flat = EqPreset('flat', 'Flat', [(60.0, 0.0), (16000.0, 0.0)]);
++
++  static const all = <EqPreset>[
++    flat,
++    EqPreset('bass', 'Bass boost', [
++      (60.0, 6.0),
++      (150.0, 4.0),
++      (400.0, 1.0),
++      (1000.0, 0.0),
++      (16000.0, 0.0),
++    ]),
++    EqPreset('less-bass', 'Less bass', [
++      (60.0, -6.0),
++      (150.0, -4.0),
++      (400.0, -1.0),
++      (1000.0, 0.0),
++      (16000.0, 0.0),
++    ]),
++    EqPreset('treble', 'Treble boost', [
++      (60.0, 0.0),
++      (2000.0, 0.0),
++      (5000.0, 3.0),
++      (10000.0, 5.0),
++      (16000.0, 6.0),
++    ]),
++    EqPreset('voice', 'Voice', [
++      (60.0, -4.0),
++      (200.0, -2.0),
++      (1000.0, 2.0),
++      (3000.0, 4.0),
++      (8000.0, 2.0),
++      (16000.0, 0.0),
++    ]),
++    EqPreset('rock', 'Rock', [
++      (60.0, 5.0),
++      (200.0, 3.0),
++      (800.0, -1.0),
++      (2500.0, 2.0),
++      (8000.0, 4.0),
++      (16000.0, 4.0),
++    ]),
++    EqPreset('pop', 'Pop', [
++      (60.0, -1.0),
++      (250.0, 2.0),
++      (1000.0, 4.0),
++      (4000.0, 2.0),
++      (16000.0, -1.0),
++    ]),
++    EqPreset('jazz', 'Jazz', [
++      (60.0, 3.0),
++      (250.0, 2.0),
++      (1000.0, -1.0),
++      (4000.0, 2.0),
++      (16000.0, 3.0),
++    ]),
++    EqPreset('classical', 'Classical', [
++      (60.0, 4.0),
++      (250.0, 2.0),
++      (1000.0, 0.0),
++      (4000.0, 2.0),
++      (16000.0, 4.0),
++    ]),
++    EqPreset('electronic', 'Electronic', [
++      (60.0, 5.0),
++      (250.0, 3.0),
++      (1000.0, 0.0),
++      (4000.0, 2.0),
++      (10000.0, 4.0),
++      (16000.0, 5.0),
++    ]),
++  ];
++
++  static EqPreset? byId(String id) {
++    for (final p in all) {
++      if (p.id == id) return p;
++    }
++    return null;
++  }
++}
++
++/// One equalizer setting. [preset] is a preset id or `custom`, in which
++/// case [gains] holds the dB of each band.
++@immutable
++class EqSettings {
++  const EqSettings({
++    this.enabled = false,
++    this.preset = 'flat',
++    this.gains = const [],
++    this.loudness = 0,
++  });
++
++  static const custom = 'custom';
++
++  final bool enabled;
++  final String preset;
++  final List<double> gains;
++
++  /// Loudness boost in dB (0 = off).
++  final double loudness;
++
++  /// dB for each band centred at [centresHz].
++  List<double> gainsFor(List<double> centresHz) {
++    if (preset == custom) {
++      return [
++        for (var i = 0; i < centresHz.length; i++)
++          i < gains.length ? gains[i] : 0,
++      ];
++    }
++    final p = EqPreset.byId(preset) ?? EqPreset.flat;
++    return [for (final hz in centresHz) p.gainAt(hz)];
++  }
++
++  EqSettings copyWith({
++    bool? enabled,
++    String? preset,
++    List<double>? gains,
++    double? loudness,
++  }) => EqSettings(
++    enabled: enabled ?? this.enabled,
++    preset: preset ?? this.preset,
++    gains: gains ?? this.gains,
++    loudness: loudness ?? this.loudness,
++  );
++
++  Map<String, Object?> toJson() => {
++    'enabled': enabled,
++    'preset': preset,
++    'gains': gains,
++    'loudness': loudness,
++  };
++
++  static EqSettings fromJson(Object? j) {
++    if (j is! Map) return const EqSettings();
++    final gains = j['gains'];
++    return EqSettings(
++      enabled: j['enabled'] == true,
++      preset: j['preset'] is String ? j['preset'] as String : 'flat',
++      gains: gains is List
++          ? [
++              for (final g in gains)
++                if (g is num) g.toDouble(),
++            ]
++          : const [],
++      loudness: j['loudness'] is num ? (j['loudness'] as num).toDouble() : 0,
++    );
++  }
++}
++
++/// The phone's bands: centre frequencies and the gain range.
++class EqBands {
++  const EqBands({
++    required this.centresHz,
++    required this.minDb,
++    required this.maxDb,
++  });
++
++  final List<double> centresHz;
++  final double minDb;
++  final double maxDb;
++}
++
++class EqualizerController extends ChangeNotifier {
++  EqualizerController({
++    required PrefsService prefs,
++    AndroidEqualizer? equalizer,
++    AndroidLoudnessEnhancer? loudness,
++  }) : _prefs = prefs,
++       _eq = equalizer,
++       _loudness = loudness {
++    _load();
++  }
++
++  final PrefsService _prefs;
++  final AndroidEqualizer? _eq;
++  final AndroidLoudnessEnhancer? _loudness;
++
++  /// False where the platform has no equalizer (iOS, tests).
++  bool get available => _eq != null;
++
++  bool _sameForAll = true;
++  bool get sameForAll => _sameForAll;
++
++  EqSettings _all = const EqSettings();
++  final Map<EqTarget, EqSettings> _byTarget = {};
++
++  /// What is playing now (decides which setting is applied).
++  EqTarget get active => _active;
++  EqTarget _active = EqTarget.music;
++
++  EqSettings settingsFor(EqTarget target) =>
++      _sameForAll ? _all : (_byTarget[target] ?? const EqSettings());
++
++  /// The bands, once the player has loaded something (Android creates the
++  /// equalizer with the first audio); null until then or without one.
++  Future<EqBands?> bands() async {
++    final eq = _eq;
++    if (eq == null) return null;
++    try {
++      final p = await eq.parameters.timeout(const Duration(seconds: 3));
++      return EqBands(
++        centresHz: [for (final b in p.bands) b.centerFrequency],
++        minDb: p.minDecibels,
++        maxDb: p.maxDecibels,
++      );
++    } catch (_) {
++      return null;
++    }
++  }
++
++  /// Switches the applied setting as the player moves between music,
++  /// radio and podcasts.
++  StreamSubscription<MediaItem?> follow(Stream<MediaItem?> items) =>
++      items.listen((item) {
++        if (item == null) return;
++        final target = EqTarget.fromKind(item.extras?['kind']);
++        if (target == _active) return;
++        _active = target;
++        notifyListeners();
++        if (!_sameForAll) _schedule();
++      });
++
++  /// [persist] false for in-between values (a slider being dragged).
++  Future<void> update(
++    EqTarget target,
++    EqSettings settings, {
++    bool persist = true,
++  }) async {
++    if (_sameForAll) {
++      _all = settings;
++    } else {
++      _byTarget[target] = settings;
++    }
++    notifyListeners();
++    if (persist) await _save();
++    if (_sameForAll || target == _active) _schedule();
++  }
++
++  Future<void> setSameForAll(bool same) async {
++    if (same == _sameForAll) return;
++    if (!same) {
++      // Start each kind from the shared setting.
++      for (final t in EqTarget.values) {
++        _byTarget[t] ??= _all;
++      }
++    } else {
++      _all = settingsFor(_active);
++    }
++    _sameForAll = same;
++    notifyListeners();
++    await _save();
++    _schedule();
++  }
++
++  // ---------------------------------------------------------------- apply
++
++  Future<void> _applying = Future.value();
++  bool _applyQueued = false;
++
++  /// Applies in order, at most one waiting (it reads the latest settings,
++  /// so a dragged slider doesn't pile up calls). An equalizer that isn't
++  /// created yet is applied as soon as the player loads something.
++  void _schedule() {
++    if (_applyQueued) return;
++    _applyQueued = true;
++    _applying = _applying.then((_) {
++      _applyQueued = false;
++      return _apply();
++    }).catchError((Object _) {});
++  }
++
++  Future<void> _apply() async {
++    final eq = _eq;
++    if (eq == null) return;
++    final s = settingsFor(_active);
++    await eq.setEnabled(s.enabled);
++    final loud = _loudness;
++    if (loud != null) {
++      await loud.setEnabled(s.enabled && s.loudness > 0);
++      await loud.setTargetGain(s.loudness);
++    }
++    if (!s.enabled) return;
++    final p = await eq.parameters;
++    final gains = s.gainsFor([for (final b in p.bands) b.centerFrequency]);
++    for (var i = 0; i < p.bands.length; i++) {
++      await p.bands[i].setGain(
++        gains[i].clamp(p.minDecibels, p.maxDecibels).toDouble(),
++      );
++    }
++  }
++
++  // ---------------------------------------------------------------- storage
++
++  void _load() {
++    final raw = _prefs.getString(PrefsService.kEqualizer);
++    if (raw != null) {
++      try {
++        final j = jsonDecode(raw);
++        if (j is Map) {
++          _sameForAll = j['same'] != false;
++          _all = EqSettings.fromJson(j['all']);
++          for (final t in EqTarget.values) {
++            if (j[t.name] != null) {
++              _byTarget[t] = EqSettings.fromJson(j[t.name]);
++            }
++          }
++        }
++      } catch (_) {
++        /* unreadable: start flat */
++      }
++    }
++    _schedule();
++  }
++
++  Future<void> _save() => _prefs.setString(
++    PrefsService.kEqualizer,
++    jsonEncode({
++      'same': _sameForAll,
++      'all': _all.toJson(),
++      for (final e in _byTarget.entries) e.key.name: e.value.toJson(),
++    }),
++  );
++}
+diff --git a/lib/features/player/presentation/equalizer_screen.dart b/lib/features/player/presentation/equalizer_screen.dart
+new file mode 100644
+index 0000000..7e91cbc
+--- /dev/null
++++ b/lib/features/player/presentation/equalizer_screen.dart
+@@ -0,0 +1,238 @@
++/// Equalizer: on/off, presets, per-band gains and a loudness boost, for
++/// everything or separately for music, radio and podcasts.
++library;
++
++import 'package:flutter/material.dart';
++import 'package:flutter_riverpod/flutter_riverpod.dart';
++
++import '../../../core/ui/common.dart';
++import '../../../data/audio/equalizer.dart';
++import '../../../main.dart' show equalizerProvider;
++
++class EqualizerScreen extends ConsumerStatefulWidget {
++  const EqualizerScreen({super.key});
++
++  static Route<void> route() =>
++      MaterialPageRoute<void>(builder: (_) => const EqualizerScreen());
++
++  @override
++  ConsumerState<EqualizerScreen> createState() => _EqualizerScreenState();
++}
++
++class _EqualizerScreenState extends ConsumerState<EqualizerScreen> {
++  late final EqualizerController _eq = ref.read(equalizerProvider);
++
++  /// Which setting is being edited when they are separate (starts on what
++  /// is playing).
++  late EqTarget _target = _eq.active;
++
++  late Future<EqBands?> _bands = _eq.bands();
++
++  EqSettings get _settings => _eq.settingsFor(_target);
++
++  /// [persist] false while a slider is dragged (saved on release).
++  Future<void> _set(EqSettings s, {bool persist = true}) =>
++      _eq.update(_target, s, persist: persist);
++
++  static String _hz(double hz) => hz >= 1000
++      ? '${(hz / 1000).toStringAsFixed(hz % 1000 == 0 ? 0 : 1)} kHz'
++      : '${hz.round()} Hz';
++
++  static String _db(double db) =>
++      '${db > 0 ? '+' : ''}${db.toStringAsFixed(1)} dB';
++
++  @override
++  Widget build(BuildContext context) {
++    return Scaffold(
++      appBar: AppBar(
++        title: const Text('Equalizer'),
++        actions: [
++          if (_eq.available)
++            TextButton(
++              onPressed: () => _set(
++                _settings.copyWith(
++                  preset: 'flat',
++                  gains: const [],
++                  loudness: 0,
++                ),
++              ),
++              child: const Text('Reset'),
++            ),
++        ],
++      ),
++      body: !_eq.available
++          ? const EmptyState(
++              icon: Icons.equalizer,
++              title: 'No equalizer here',
++              message: 'The equalizer works on Android phones.',
++            )
++          : ListenableBuilder(
++              listenable: _eq,
++              builder: (context, _) => _body(context),
++            ),
++    );
++  }
++
++  Widget _body(BuildContext context) {
++    final theme = Theme.of(context);
++    final s = _settings;
++    return ListView(
++      padding: const EdgeInsets.only(bottom: 24),
++      children: [
++        SwitchListTile(
++          title: const Text('Same for everything'),
++          subtitle: const Text(
++            'Turn off for separate settings for music, radio and podcasts',
++          ),
++          value: _eq.sameForAll,
++          onChanged: _eq.setSameForAll,
++        ),
++        if (!_eq.sameForAll)
++          Padding(
++            padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
++            child: SegmentedButton<EqTarget>(
++              segments: [
++                for (final t in EqTarget.values)
++                  ButtonSegment(
++                    value: t,
++                    label: Text(t.label),
++                    icon: t == _eq.active
++                        ? const Icon(Icons.graphic_eq, size: 18)
++                        : null,
++                  ),
++              ],
++              selected: {_target},
++              onSelectionChanged: (v) => setState(() => _target = v.first),
++            ),
++          ),
++        const Divider(),
++        SwitchListTile(
++          title: Text(
++            _eq.sameForAll ? 'Equalizer' : 'Equalizer for ${_target.label}',
++          ),
++          value: s.enabled,
++          onChanged: (on) => _set(s.copyWith(enabled: on)),
++        ),
++        Padding(
++          padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
++          child: Wrap(
++            spacing: 8,
++            runSpacing: 8,
++            children: [
++              for (final p in EqPreset.all)
++                ChoiceChip(
++                  label: Text(p.label),
++                  selected: s.preset == p.id,
++                  onSelected: (_) => _set(
++                    s.copyWith(enabled: true, preset: p.id, gains: const []),
++                  ),
++                ),
++              if (s.preset == EqSettings.custom)
++                const ChoiceChip(
++                  label: Text('Custom'),
++                  selected: true,
++                  onSelected: null,
++                ),
++            ],
++          ),
++        ),
++        FutureBuilder<EqBands?>(
++          future: _bands,
++          builder: (context, snap) {
++            if (snap.connectionState != ConnectionState.done) {
++              return const Padding(
++                padding: EdgeInsets.all(24),
++                child: centeredSpinner,
++              );
++            }
++            final bands = snap.data;
++            if (bands == null) {
++              return ListTile(
++                leading: const Icon(Icons.info_outline),
++                title: const Text(
++                  'Play something to adjust each band. Presets work now.',
++                ),
++                trailing: TextButton(
++                  onPressed: () => setState(() => _bands = _eq.bands()),
++                  child: const Text('Try again'),
++                ),
++              );
++            }
++            final gains = s.gainsFor(bands.centresHz);
++            return Column(
++              children: [
++                for (var i = 0; i < bands.centresHz.length; i++)
++                  Padding(
++                    padding: const EdgeInsets.symmetric(horizontal: 16),
++                    child: Row(
++                      children: [
++                        SizedBox(
++                          width: 64,
++                          child: Text(
++                            _hz(bands.centresHz[i]),
++                            style: theme.textTheme.labelLarge,
++                          ),
++                        ),
++                        Expanded(
++                          child: Slider(
++                            min: bands.minDb,
++                            max: bands.maxDb,
++                            value: gains[i]
++                                .clamp(bands.minDb, bands.maxDb)
++                                .toDouble(),
++                            semanticFormatterCallback: _db,
++                            onChanged: (v) => _set(
++                              s.copyWith(
++                                enabled: true,
++                                preset: EqSettings.custom,
++                                gains: [
++                                  for (var j = 0; j < gains.length; j++)
++                                    j == i ? v : gains[j],
++                                ],
++                              ),
++                              persist: false,
++                            ),
++                            onChangeEnd: (_) => _set(_settings),
++                          ),
++                        ),
++                        SizedBox(
++                          width: 64,
++                          child: Text(
++                            _db(gains[i]),
++                            textAlign: TextAlign.end,
++                            style: theme.textTheme.bodySmall,
++                          ),
++                        ),
++                      ],
++                    ),
++                  ),
++              ],
++            );
++          },
++        ),
++        const Divider(),
++        ListTile(
++          title: const Text('Loudness boost'),
++          subtitle: const Text(
++            'Makes quiet podcasts and radio easier to hear',
++          ),
++          trailing: Text(s.loudness == 0 ? 'Off' : _db(s.loudness)),
++        ),
++        Padding(
++          padding: const EdgeInsets.symmetric(horizontal: 16),
++          child: Slider(
++            max: 10,
++            divisions: 10,
++            value: s.loudness.clamp(0, 10).toDouble(),
++            label: s.loudness == 0 ? 'Off' : _db(s.loudness),
++            onChanged: (v) => _set(
++              s.copyWith(enabled: true, loudness: v),
++              persist: false,
++            ),
++            onChangeEnd: (_) => _set(_settings),
++          ),
++        ),
++      ],
++    );
++  }
++}
+diff --git a/lib/features/player/presentation/live_player_view.dart b/lib/features/player/presentation/live_player_view.dart
+index 7929ea5..b1ae844 100755
+--- a/lib/features/player/presentation/live_player_view.dart
++++ b/lib/features/player/presentation/live_player_view.dart
+@@ -24,6 +24,7 @@ import '../../radio/presentation/radiko_schedule_screen.dart';
+ import '../../recording/application/recorder.dart';
+ import '../../recording/presentation/recordings_screen.dart';
+ import '../application/player_providers.dart';
++import 'equalizer_screen.dart';
+ 
+ class LivePlayerView extends ConsumerWidget {
+   const LivePlayerView({
+@@ -914,6 +915,12 @@ class _Actions extends ConsumerWidget {
+           selected: sleepOn,
+           onPressed: onSleepTimer,
+         ),
++        _QuickAction(
++          icon: Icons.equalizer,
++          label: 'EQ',
++          onPressed: () =>
++              Navigator.of(context).push(EqualizerScreen.route()),
++        ),
+         Builder(
+           // Own context so the share sheet anchors on this button.
+           builder: (buttonContext) => _QuickAction(
+diff --git a/lib/features/player/presentation/now_playing_screen.dart b/lib/features/player/presentation/now_playing_screen.dart
+index 06df91b..4de7d7e 100755
+--- a/lib/features/player/presentation/now_playing_screen.dart
++++ b/lib/features/player/presentation/now_playing_screen.dart
+@@ -19,6 +19,7 @@ import '../../../data/db/app_database.dart' show Track;
+ import '../../../main.dart' show audioHandlerProvider, trackRepositoryProvider;
+ import '../../music/presentation/track_widgets.dart' show showAddToPlaylist;
+ import '../application/player_providers.dart';
++import 'equalizer_screen.dart';
+ import 'live_player_view.dart';
+ 
+ class NowPlayingScreen extends ConsumerStatefulWidget {
+@@ -528,6 +529,13 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen> {
+                                 : 'Sleep timer',
+                           ),
+                         ),
++                        TextButton.icon(
++                          onPressed: () => Navigator.of(
++                            context,
++                          ).push(EqualizerScreen.route()),
++                          icon: const Icon(Icons.equalizer),
++                          label: const Text('EQ'),
++                        ),
+                         if (item.id.startsWith('track:'))
+                           TextButton.icon(
+                             onPressed: () => _addCurrentToPlaylist(item.id),
+diff --git a/lib/features/settings/settings_tab.dart b/lib/features/settings/settings_tab.dart
+index 9fbe532..760d2ff 100755
+--- a/lib/features/settings/settings_tab.dart
++++ b/lib/features/settings/settings_tab.dart
+@@ -23,6 +23,7 @@ import '../../core/services/permissions.dart';
+ import '../../core/ui/common.dart';
+ import '../../core/ui/folder_browser.dart';
+ import '../music/presentation/music_detail_screens.dart';
++import '../player/presentation/equalizer_screen.dart';
+ import '../setup/storage_settings.dart';
+ import '../downloads/application/download_queue.dart';
+ import '../downloads/domain/media_downloader.dart';
+@@ -444,6 +445,16 @@ class _SettingsTabState extends ConsumerState<SettingsTab> {
+               ),
+             ),
+           ),
++          header('Sound'),
++          ListTile(
++            leading: const Icon(Icons.equalizer),
++            title: const Text('Equalizer'),
++            subtitle: const Text(
++              'Presets, bands and loudness boost for music, radio and '
++              'podcasts',
++            ),
++            onTap: () => Navigator.of(context).push(EqualizerScreen.route()),
++          ),
+           header('Appearance'),
+           Padding(
+             padding: const EdgeInsets.symmetric(horizontal: 16),
+diff --git a/lib/main.dart b/lib/main.dart
+index 69b471f..9c21e55 100755
+--- a/lib/main.dart
++++ b/lib/main.dart
+@@ -3,6 +3,7 @@
+ library;
+ 
+ import 'dart:async';
++import 'dart:io';
+ 
+ import 'package:audio_service/audio_service.dart';
+ import 'package:audio_session/audio_session.dart';
+@@ -16,6 +17,7 @@ import 'core/services/secure_settings.dart';
+ import 'core/services/storage_service.dart';
+ import 'data/audio/audio_playback_handler.dart';
+ import 'data/audio/audio_session_controller.dart';
++import 'data/audio/equalizer.dart';
+ import 'data/db/app_database.dart';
+ import 'data/remote/radiko_api.dart';
+ import 'data/repositories/podcast_repository.dart';
+@@ -92,6 +94,12 @@ final radikoApiProvider = Provider<RadikoApi>((ref) {
+   return api;
+ });
+ 
++/// Equalizer for all playback. Without the player's audio effects (iOS,
++/// tests) it keeps settings but applies nothing; main() supplies them.
++final equalizerProvider = Provider<EqualizerController>(
++  (ref) => EqualizerController(prefs: ref.watch(prefsProvider)),
++);
++
+ final prefsProvider = Provider<PrefsService>((ref) {
+   // Resolved in main() (or initPrefs() in tests) before runApp.
+   return _prefsInstance!;
+@@ -166,7 +174,14 @@ Future<void> main() async {
+   await session.configure(const AudioSessionConfiguration.music());
+ 
+   final db = AppDatabase();
+-  final player = AudioPlayer();
++  // Equalizer + loudness boost on everything the player plays (Android).
++  final equalizer = Platform.isAndroid ? AndroidEqualizer() : null;
++  final loudness = Platform.isAndroid ? AndroidLoudnessEnhancer() : null;
++  final player = AudioPlayer(
++    audioPipeline: equalizer == null || loudness == null
++        ? null
++        : AudioPipeline(androidAudioEffects: [loudness, equalizer]),
++  );
+ 
+   // Registers the handler with the OS media session: lock screen,
+   // notification, Bluetooth/headset buttons and the Android foreground
+@@ -182,12 +197,18 @@ Future<void> main() async {
+     ),
+   );
+   await handler.init();
++  final eq = EqualizerController(
++    prefs: prefs,
++    equalizer: equalizer,
++    loudness: loudness,
++  )..follow(handler.mediaItem);
+ 
+   final container = ProviderContainer(
+     overrides: [
+       databaseProvider.overrideWithValue(db),
+       audioHandlerProvider.overrideWithValue(handler),
+       secureSettingsProvider.overrideWithValue(secrets),
++      equalizerProvider.overrideWithValue(eq),
+     ],
+   );
+   // Restore the persisted queue paused (no audio on cold start).
+diff --git a/test/data/audio/equalizer_test.dart b/test/data/audio/equalizer_test.dart
+new file mode 100644
+index 0000000..0b8ef19
+--- /dev/null
++++ b/test/data/audio/equalizer_test.dart
+@@ -0,0 +1,70 @@
++import 'package:flutter_test/flutter_test.dart';
++import 'package:projectaudio/data/audio/equalizer.dart';
++
++void main() {
++  group('EqPreset', () {
++    const bass = EqPreset('b', 'B', [(100.0, 6.0), (1000.0, 0.0)]);
++
++    test('holds the end values outside its points', () {
++      expect(bass.gainAt(30), 6);
++      expect(bass.gainAt(20000), 0);
++    });
++
++    test('interpolates on a log scale', () {
++      // 316 Hz is halfway between 100 and 1000 on a log scale.
++      expect(bass.gainAt(316.2278), closeTo(3, 0.001));
++    });
++
++    test('every preset id is unique and findable', () {
++      final ids = EqPreset.all.map((p) => p.id).toList();
++      expect(ids.toSet().length, ids.length);
++      for (final id in ids) {
++        expect(EqPreset.byId(id)?.id, id);
++      }
++    });
++  });
++
++  group('EqSettings', () {
++    const bands = [60.0, 230.0, 910.0, 3600.0, 14000.0];
++
++    test('flat is zero on every band', () {
++      expect(const EqSettings().gainsFor(bands), everyElement(0));
++    });
++
++    test('custom gains map to bands, missing ones are 0', () {
++      const s = EqSettings(preset: EqSettings.custom, gains: [3, -2]);
++      expect(s.gainsFor(bands), [3, -2, 0, 0, 0]);
++    });
++
++    test('an unknown preset falls back to flat', () {
++      expect(const EqSettings(preset: 'gone').gainsFor(bands), everyElement(0));
++    });
++
++    test('json round trip', () {
++      const s = EqSettings(
++        enabled: true,
++        preset: EqSettings.custom,
++        gains: [1.5, -3],
++        loudness: 4,
++      );
++      final back = EqSettings.fromJson(s.toJson());
++      expect(back.enabled, isTrue);
++      expect(back.preset, EqSettings.custom);
++      expect(back.gains, [1.5, -3]);
++      expect(back.loudness, 4);
++    });
++
++    test('garbage reads as the default', () {
++      final s = EqSettings.fromJson('nope');
++      expect(s.enabled, isFalse);
++      expect(s.preset, 'flat');
++    });
++  });
++
++  test('targets follow the playing kind', () {
++    expect(EqTarget.fromKind('track'), EqTarget.music);
++    expect(EqTarget.fromKind('station'), EqTarget.radio);
++    expect(EqTarget.fromKind('episode'), EqTarget.podcasts);
++    expect(EqTarget.fromKind(null), EqTarget.music);
++  });
++}
+-- 
+2.34.1
+

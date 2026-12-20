@@ -1,0 +1,8 @@
+b0b30f17df621265dec696196bc0412e  docs/GUIDE.md
+886f2b5d67e24059a5dacc4f96a75645  lib/core/ui/app_theme.dart
+60e986d01d59f5ef73a710455935da74  lib/features/player/application/artwork_palette.dart
+67ffe973a8c7ef6775dff4d4846361f2  lib/features/player/presentation/mini_player.dart
+59d2758215ff49c3ce75dbc698dffecd  lib/features/player/presentation/now_playing_screen.dart
+1fcb0e50018b17b4cc0f5173d188119f  lib/features/player/presentation/track_swipe.dart
+9c4e813737ffacbf008f908b9a51fd40  lib/features/radio/presentation/radio_tab.dart
+8e8381f463176e6d26e27ccd305cd648  lib/features/shell/app_shell.dart

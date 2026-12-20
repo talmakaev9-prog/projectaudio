@@ -1,0 +1,62 @@
+From 4147ebd10611dd2c1889e8e21c9f3c348d94244a Mon Sep 17 00:00:00 2001
+From: afk <afk@local>
+Date: Mon, 7 Dec 2026 22:29:43 +0000
+Subject: [PATCH 01/12] Start finished songs and episodes from the beginning
+ next time
+
+A finished item kept the position saved in its last seconds, so playing it
+again (or Repeat all coming round) started a few seconds before the end and
+skipped straight on. Reset the saved position when an item completes, and
+mark a finished podcast episode as played.
+---
+ lib/data/audio/audio_playback_handler.dart | 21 +++++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/lib/data/audio/audio_playback_handler.dart b/lib/data/audio/audio_playback_handler.dart
+index d524164..9734fbd 100755
+--- a/lib/data/audio/audio_playback_handler.dart
++++ b/lib/data/audio/audio_playback_handler.dart
+@@ -265,6 +265,9 @@ class AudioPlaybackHandler extends BaseAudioHandler
+     _positionSub = _player.positionStream.listen((pos) {
+       final src = current;
+       if (src == null || src.isLive || !_player.playing) return;
++      // The end position of a finished item must not be saved over the
++      // reset in _onCompleted.
++      if (_player.processingState == ProcessingState.completed) return;
+       final ms = pos.inMilliseconds;
+       if ((ms - _lastSavedPosMs).abs() < 5000) return;
+       _lastSavedPosMs = ms;
+@@ -597,12 +600,30 @@ class AudioPlaybackHandler extends BaseAudioHandler
+     }
+   }
+ 
++  /// A track or episode that played to the end starts from the beginning
++  /// next time, and a finished episode counts as played.
++  Future<void> _resetFinished(PlaybackSource src) async {
++    await _savePosition(src.key, 0);
++    final episodeId = src.episodeId;
++    if (src.kind == PlaybackKind.episode && episodeId != null) {
++      await (_db.update(_db.episodes)..where((e) => e.id.equals(episodeId)))
++          .write(
++            const EpisodesCompanion(
++              positionMs: Value(0),
++              completed: Value(true),
++            ),
++          );
++    }
++  }
++
+   Future<void> _onCompleted() async {
+     // A live stream never "ends": the server dropped it.
+     if (current?.isLive ?? false) {
+       await _reconnect();
+       return;
+     }
++    final finished = current;
++    if (finished != null) await _resetFinished(finished);
+     switch (repeatMode) {
+       case RepeatMode.one:
+         await _player.seek(Duration.zero);
+-- 
+2.34.1
+

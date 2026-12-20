@@ -1,0 +1,154 @@
+From 7992e2cf79434dbd737bc236904376d92f87fada Mon Sep 17 00:00:00 2001
+From: afk <afk@local>
+Date: Mon, 7 Dec 2026 22:30:19 +0000
+Subject: [PATCH 02/12] Show how much of a podcast episode is left
+
+Playback now keeps the episode's own position up to date (once a minute),
+so a started episode reads "12 min left" in its show and the Downloaded tab.
+---
+ lib/data/audio/audio_playback_handler.dart    | 15 ++++++
+ .../podcasts/presentation/show_screen.dart    | 12 +++++
+ .../podcasts/episode_time_left_test.dart      | 49 +++++++++++++++++++
+ 3 files changed, 76 insertions(+)
+ create mode 100644 test/features/podcasts/episode_time_left_test.dart
+
+diff --git a/lib/data/audio/audio_playback_handler.dart b/lib/data/audio/audio_playback_handler.dart
+index 9734fbd..3029ec7 100755
+--- a/lib/data/audio/audio_playback_handler.dart
++++ b/lib/data/audio/audio_playback_handler.dart
+@@ -272,6 +272,18 @@ class AudioPlaybackHandler extends BaseAudioHandler
+       if ((ms - _lastSavedPosMs).abs() < 5000) return;
+       _lastSavedPosMs = ms;
+       unawaited(_savePosition(src.key, ms));
++      // The episode row only needs minutes for its "12 min left" label.
++      final episodeId = src.episodeId;
++      if (src.kind == PlaybackKind.episode && episodeId != null) {
++        final minute = ms ~/ 60000;
++        if (minute != _lastEpisodeMinute) {
++          _lastEpisodeMinute = minute;
++          unawaited(
++            (_db.update(_db.episodes)..where((e) => e.id.equals(episodeId)))
++                .write(EpisodesCompanion(positionMs: Value(ms))),
++          );
++        }
++      }
+     });
+ 
+     // Live streams that drop raise errors here: reconnect.
+@@ -289,6 +301,7 @@ class AudioPlaybackHandler extends BaseAudioHandler
+   }
+ 
+   int _lastSavedPosMs = -1;
++  int _lastEpisodeMinute = -1;
+ 
+   Future<void> _savePosition(String key, int ms) async {
+     await (_db
+@@ -334,6 +347,7 @@ class AudioPlaybackHandler extends BaseAudioHandler
+     _queueIndex = index.clamp(0, _queue.length - 1);
+     final src = _queue[_queueIndex];
+     _lastSavedPosMs = -1;
++    _lastEpisodeMinute = -1;
+     final token = ++_loadToken;
+ 
+     final position = await _loadPosition(src.key);
+@@ -467,6 +481,7 @@ class AudioPlaybackHandler extends BaseAudioHandler
+     _queueIndex = index;
+     final src = _queue[index];
+     _lastSavedPosMs = -1;
++    _lastEpisodeMinute = -1;
+     final token = ++_loadToken;
+     // Show what is loading right away (Next feels instant, even on a slow
+     // stream); a failed load below flags it as an error.
+diff --git a/lib/features/podcasts/presentation/show_screen.dart b/lib/features/podcasts/presentation/show_screen.dart
+index bd5212a..9585979 100755
+--- a/lib/features/podcasts/presentation/show_screen.dart
++++ b/lib/features/podcasts/presentation/show_screen.dart
+@@ -289,6 +289,16 @@ class _ShowBodyState extends ConsumerState<_ShowBody> {
+   }
+ }
+ 
++/// "12 min left" for an episode that was started and not finished,
++/// "Started" when the feed gives no length.
++String? episodeTimeLeft(Episode e) {
++  if (e.completed || e.positionMs <= 0) return null;
++  final total = e.durationMs;
++  if (total == null || total <= 0) return 'Started';
++  final minutes = ((total - e.positionMs) / 60000).ceil();
++  return minutes <= 0 ? null : '$minutes min left';
++}
++
+ /// One episode: tap to play (downloaded copy preferred), download control
+ /// on the right, more actions in the menu.
+ class EpisodeTile extends ConsumerWidget {
+@@ -313,11 +323,13 @@ class EpisodeTile extends ConsumerWidget {
+     final theme = Theme.of(context);
+     final downloads = ref.read(episodeDownloadsProvider.notifier);
+ 
++    final timeLeft = episodeTimeLeft(e);
+     final meta = [
+       if (e.publishMs != null)
+         formatDate(DateTime.fromMillisecondsSinceEpoch(e.publishMs!)),
+       if (formatMs(e.durationMs) != null) formatMs(e.durationMs)!,
+       if (e.completed) 'Played',
++      if (timeLeft != null) timeLeft,
+       if (status == DownloadStatus.failed && progress == null)
+         'Download failed${e.errorText == null ? '' : ': ${e.errorText}'}',
+       if (status == DownloadStatus.paused && progress == null) 'Paused',
+diff --git a/test/features/podcasts/episode_time_left_test.dart b/test/features/podcasts/episode_time_left_test.dart
+new file mode 100644
+index 0000000..063cfde
+--- /dev/null
++++ b/test/features/podcasts/episode_time_left_test.dart
+@@ -0,0 +1,49 @@
++import 'package:flutter_test/flutter_test.dart';
++import 'package:projectaudio/data/db/app_database.dart';
++import 'package:projectaudio/features/podcasts/presentation/show_screen.dart';
++
++Episode _episode({
++  int positionMs = 0,
++  int? durationMs,
++  bool completed = false,
++}) => Episode(
++  id: 1,
++  podcastId: 1,
++  guid: 'g',
++  title: 'Episode',
++  enclosureUrl: 'https://example.com/e.mp3',
++  durationMs: durationMs,
++  positionMs: positionMs,
++  completed: completed,
++  downloadStatus: 'queued',
++  downloadedBytes: 0,
++  addedMs: 0,
++);
++
++void main() {
++  test('nothing for an episode not started', () {
++    expect(episodeTimeLeft(_episode(durationMs: 3600000)), isNull);
++  });
++
++  test('minutes left, rounded up', () {
++    expect(
++      episodeTimeLeft(
++        _episode(positionMs: 3600000 - 61000, durationMs: 3600000),
++      ),
++      '2 min left',
++    );
++  });
++
++  test('nothing once played', () {
++    expect(
++      episodeTimeLeft(
++        _episode(positionMs: 60000, durationMs: 3600000, completed: true),
++      ),
++      isNull,
++    );
++  });
++
++  test('"Started" when the feed has no length', () {
++    expect(episodeTimeLeft(_episode(positionMs: 60000)), 'Started');
++  });
++}
+-- 
+2.34.1
+

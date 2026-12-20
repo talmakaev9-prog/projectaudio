@@ -1,0 +1,85 @@
+From d6575fa220a5a608c9985fe737e85f7deef9782e Mon Sep 17 00:00:00 2001
+From: afk <afk@local>
+Date: Mon, 7 Dec 2026 22:36:44 +0000
+Subject: [PATCH 10/12] Start an episode over after marking it played or
+ unplayed
+
+Mark as played kept the player's saved position, so playing the episode
+again (or after marking it unplayed) jumped back to where it was left.
+---
+ lib/data/repositories/podcast_repository.dart |  9 +++++++
+ .../podcasts/presentation/show_screen.dart    |  2 +-
+ test/repositories_test.dart                   | 24 +++++++++++++++++++
+ 3 files changed, 34 insertions(+), 1 deletion(-)
+
+diff --git a/lib/data/repositories/podcast_repository.dart b/lib/data/repositories/podcast_repository.dart
+index 9ea88ef..35b1af1 100755
+--- a/lib/data/repositories/podcast_repository.dart
++++ b/lib/data/repositories/podcast_repository.dart
+@@ -235,6 +235,15 @@ class PodcastRepository {
+     )..where((e) => e.id.equals(episodeId))).write(companion);
+   }
+ 
++  /// "Mark as played" / "Mark as unplayed": either way the episode starts
++  /// from the beginning next time.
++  Future<void> setPlayed(int episodeId, bool played) async {
++    await setPosition(episodeId, 0, completed: played);
++    await (_db.delete(
++      _db.playbackPositions,
++    )..where((p) => p.key.equals('episode:$episodeId'))).go();
++  }
++
+   Future<void> deleteEpisode(int episodeId, {String? filePath}) async {
+     await (_db.delete(_db.episodes)..where((e) => e.id.equals(episodeId))).go();
+   }
+diff --git a/lib/features/podcasts/presentation/show_screen.dart b/lib/features/podcasts/presentation/show_screen.dart
+index 9585979..ac69348 100755
+--- a/lib/features/podcasts/presentation/show_screen.dart
++++ b/lib/features/podcasts/presentation/show_screen.dart
+@@ -490,7 +490,7 @@ class EpisodeTile extends ConsumerWidget {
+           ),
+         );
+       case 'played':
+-        await repo.setPosition(e.id, e.positionMs, completed: !e.completed);
++        await repo.setPlayed(e.id, !e.completed);
+       case 'cancel':
+         await downloads.cancel(e, show: show);
+       case 'delete':
+diff --git a/test/repositories_test.dart b/test/repositories_test.dart
+index 578fb77..9d0f0bb 100755
+--- a/test/repositories_test.dart
++++ b/test/repositories_test.dart
+@@ -299,6 +299,30 @@ void main() {
+       expect(list.map((e) => e.title), ['New', 'Old']);
+     });
+ 
++    test('marking played or unplayed starts the episode over', () async {
++      final pid = await podcasts.upsertPodcast(feedUrl: 'https://f3');
++      await podcasts.upsertEpisodes(pid, [
++        const EpisodeData(guid: 'g', title: 'E', enclosureUrl: 'u'),
++      ]);
++      final ep = (await podcasts.episodes(pid)).single;
++      await podcasts.setPosition(ep.id, 90000);
++      await db
++          .into(db.playbackPositions)
++          .insert(
++            PlaybackPositionsCompanion.insert(
++              key: 'episode:${ep.id}',
++              positionMs: const Value(90000),
++            ),
++          );
++
++      await podcasts.setPlayed(ep.id, true);
++
++      final e = await podcasts.episodeById(ep.id);
++      expect(e!.completed, isTrue);
++      expect(e.positionMs, 0);
++      expect(await db.select(db.playbackPositions).get(), isEmpty);
++    });
++
+     test('delete podcast cascades episodes', () async {
+       final pid = await podcasts.upsertPodcast(feedUrl: 'https://f2');
+       await podcasts.upsertEpisodes(pid, [
+-- 
+2.34.1
+

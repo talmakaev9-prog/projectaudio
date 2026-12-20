@@ -1,0 +1,76 @@
+From 4ce50983e7849995422821c0edb45925a7adc55e Mon Sep 17 00:00:00 2001
+From: afk <afk@local>
+Date: Mon, 7 Dec 2026 22:37:21 +0000
+Subject: [PATCH 11/12] Fade out over the last 10 seconds of the sleep timer
+
+The sleep timer cut the sound off mid-word, which is what wakes you up.
+The volume now fades over the last 10 seconds before the pause and is set
+back afterwards; cancelling the timer during the fade stops it.
+---
+ lib/data/audio/audio_playback_handler.dart | 32 ++++++++++++++++++++--
+ 1 file changed, 30 insertions(+), 2 deletions(-)
+
+diff --git a/lib/data/audio/audio_playback_handler.dart b/lib/data/audio/audio_playback_handler.dart
+index 6270db4..4a0cbc2 100755
+--- a/lib/data/audio/audio_playback_handler.dart
++++ b/lib/data/audio/audio_playback_handler.dart
+@@ -846,19 +846,46 @@ class AudioPlaybackHandler extends BaseAudioHandler
+ 
+   // ------------------------------------------------------------ sleep timer
+ 
++  static const _sleepFade = Duration(seconds: 10);
++
++  /// Bumped whenever the sleep timer changes, so a fade in progress stops.
++  int _sleepGeneration = 0;
++
+   void startSleepTimer(Duration duration) {
+     _sleepTimer?.cancel();
+     sleepAtEndOfItem = false;
++    final generation = ++_sleepGeneration;
+     final endsAt = DateTime.now().add(duration).millisecondsSinceEpoch;
+     sleepTimerEndsAt = DateTime.now().add(duration);
+-    _sleepTimer = Timer(duration, () async {
++    // The volume fades out over the last 10 seconds instead of cutting off.
++    final fadeStart = duration > _sleepFade
++        ? duration - _sleepFade
++        : Duration.zero;
++    _sleepTimer = Timer(fadeStart, () async {
++      await _fadeOutAndPause(generation);
++      if (generation != _sleepGeneration) return;
+       sleepTimerEndsAt = null;
+-      await pause();
+       await _prefs.remove(PrefsService.kSleepTimerEndsAt);
+     });
+     unawaited(_prefs.setInt(PrefsService.kSleepTimerEndsAt, endsAt));
+   }
+ 
++  Future<void> _fadeOutAndPause(int generation) async {
++    final volume = _player.volume;
++    const steps = 20;
++    final step = _sleepFade ~/ steps;
++    try {
++      for (var i = steps - 1; i >= 0; i--) {
++        if (generation != _sleepGeneration || !_player.playing) return;
++        await _player.setVolume(volume * i / steps);
++        await Future<void>.delayed(step);
++      }
++      if (generation == _sleepGeneration) await pause();
++    } finally {
++      await _player.setVolume(volume);
++    }
++  }
++
+   /// Sleep timer option: pause when the current track or episode ends.
+   bool sleepAtEndOfItem = false;
+ 
+@@ -869,6 +896,7 @@ class AudioPlaybackHandler extends BaseAudioHandler
+ 
+   void cancelSleepTimer() {
+     _sleepTimer?.cancel();
++    _sleepGeneration++;
+     sleepTimerEndsAt = null;
+     sleepAtEndOfItem = false;
+     unawaited(_prefs.remove(PrefsService.kSleepTimerEndsAt));
+-- 
+2.34.1
+

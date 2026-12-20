@@ -1,0 +1,2937 @@
+diff --git a/lib/core/constants.dart b/lib/core/constants.dart
+index 8d2edfc..bb683e7 100755
+--- a/lib/core/constants.dart
++++ b/lib/core/constants.dart
+@@ -14,6 +14,9 @@ class AppConstants {
+   static const soundcloudDirName = 'SoundCloud';
+   static const cacheDirName = 'cache';
+ 
++  /// Cover images of YouTube downloads, `<video id>.jpg`, inside the cache.
++  static const youtubeCoversDirName = 'youtube-covers';
++
+   // ---- Supported audio formats ----
+   static const audioExtensions = <String>{
+     '.mp3',
+diff --git a/lib/core/services/prefs_service.dart b/lib/core/services/prefs_service.dart
+index ef543ac..0e2c60a 100755
+--- a/lib/core/services/prefs_service.dart
++++ b/lib/core/services/prefs_service.dart
+@@ -22,6 +22,8 @@ class PrefsService {
+   static const kRecordingFormat = 'recording_format';
+   static const kQueueKeys = 'queue_keys'; // playback-source keys
+   static const kQueueIndex = 'queue_index';
++  static const kLastPlaylistId = 'last_playlist_id';
++  static const kEqualizer = 'equalizer'; // json, see EqualizerController
+ 
+   /// Set once the device Music/Download folders were added to the scan list
+   /// (so a folder the user removes is not re-added on the next scan).
+diff --git a/lib/data/audio/audio_playback_handler.dart b/lib/data/audio/audio_playback_handler.dart
+index d524164..4a0cbc2 100755
+--- a/lib/data/audio/audio_playback_handler.dart
++++ b/lib/data/audio/audio_playback_handler.dart
+@@ -230,9 +230,12 @@ class AudioPlaybackHandler extends BaseAudioHandler
+   void _bindPlayer() {
+     _playerStateSub = _player.playerStateStream.listen((state) {
+       final processing = state.processingState;
+-      if (processing == ProcessingState.completed) {
++      // Only on reaching the end: a pause while completed emits again.
++      if (processing == ProcessingState.completed &&
++          _lastProcessing != ProcessingState.completed) {
+         unawaited(_onCompleted());
+       }
++      _lastProcessing = processing;
+       playbackState.add(
+         playbackState.value.copyWith(
+           playing: state.playing,
+@@ -265,10 +268,25 @@ class AudioPlaybackHandler extends BaseAudioHandler
+     _positionSub = _player.positionStream.listen((pos) {
+       final src = current;
+       if (src == null || src.isLive || !_player.playing) return;
++      // The end position of a finished item must not be saved over the
++      // reset in _onCompleted.
++      if (_player.processingState == ProcessingState.completed) return;
+       final ms = pos.inMilliseconds;
+       if ((ms - _lastSavedPosMs).abs() < 5000) return;
+       _lastSavedPosMs = ms;
+       unawaited(_savePosition(src.key, ms));
++      // The episode row only needs minutes for its "12 min left" label.
++      final episodeId = src.episodeId;
++      if (src.kind == PlaybackKind.episode && episodeId != null) {
++        final minute = ms ~/ 60000;
++        if (minute != _lastEpisodeMinute) {
++          _lastEpisodeMinute = minute;
++          unawaited(
++            (_db.update(_db.episodes)..where((e) => e.id.equals(episodeId)))
++                .write(EpisodesCompanion(positionMs: Value(ms))),
++          );
++        }
++      }
+     });
+ 
+     // Live streams that drop raise errors here: reconnect.
+@@ -286,6 +304,8 @@ class AudioPlaybackHandler extends BaseAudioHandler
+   }
+ 
+   int _lastSavedPosMs = -1;
++  ProcessingState? _lastProcessing;
++  int _lastEpisodeMinute = -1;
+ 
+   Future<void> _savePosition(String key, int ms) async {
+     await (_db
+@@ -331,6 +351,7 @@ class AudioPlaybackHandler extends BaseAudioHandler
+     _queueIndex = index.clamp(0, _queue.length - 1);
+     final src = _queue[_queueIndex];
+     _lastSavedPosMs = -1;
++    _lastEpisodeMinute = -1;
+     final token = ++_loadToken;
+ 
+     final position = await _loadPosition(src.key);
+@@ -464,6 +485,7 @@ class AudioPlaybackHandler extends BaseAudioHandler
+     _queueIndex = index;
+     final src = _queue[index];
+     _lastSavedPosMs = -1;
++    _lastEpisodeMinute = -1;
+     final token = ++_loadToken;
+     // Show what is loading right away (Next feels instant, even on a slow
+     // stream); a failed load below flags it as an error.
+@@ -478,12 +500,10 @@ class AudioPlaybackHandler extends BaseAudioHandler
+ 
+     _loadingSource = true;
+     try {
+-      if (src.isLocal) {
+-        await _player.setFilePath(src.uri);
+-      } else {
+-        await _player.setUrl(src.uri);
+-      }
+-      if (start > Duration.zero) {
++      final duration = src.isLocal
++          ? await _player.setFilePath(src.uri)
++          : await _player.setUrl(src.uri);
++      if (start > Duration.zero && _resumes(src, duration)) {
+         await _player.seek(start);
+       }
+     } catch (e) {
+@@ -504,6 +524,12 @@ class AudioPlaybackHandler extends BaseAudioHandler
+     return _Load.ok;
+   }
+ 
++  /// Songs start from the top when picked again; episodes and long files
++  /// (recordings, audiobooks, mixes) carry on where they stopped.
++  static bool _resumes(PlaybackSource src, Duration? duration) =>
++      src.kind != PlaybackKind.track ||
++      (duration != null && duration >= const Duration(minutes: 20));
++
+   void _showLoadError(PlaybackSource src, String message) {
+     mediaItem.add(_mediaItemFor(src));
+     _emitQueue();
+@@ -597,12 +623,36 @@ class AudioPlaybackHandler extends BaseAudioHandler
+     }
+   }
+ 
++  /// A track or episode that played to the end starts from the beginning
++  /// next time, and a finished episode counts as played.
++  Future<void> _resetFinished(PlaybackSource src) async {
++    await _savePosition(src.key, 0);
++    final episodeId = src.episodeId;
++    if (src.kind == PlaybackKind.episode && episodeId != null) {
++      await (_db.update(_db.episodes)..where((e) => e.id.equals(episodeId)))
++          .write(
++            const EpisodesCompanion(
++              positionMs: Value(0),
++              completed: Value(true),
++            ),
++          );
++    }
++  }
++
+   Future<void> _onCompleted() async {
+     // A live stream never "ends": the server dropped it.
+     if (current?.isLive ?? false) {
+       await _reconnect();
+       return;
+     }
++    final finished = current;
++    if (finished != null) await _resetFinished(finished);
++    if (sleepAtEndOfItem) {
++      sleepAtEndOfItem = false;
++      await _player.pause();
++      await _player.seek(Duration.zero);
++      return;
++    }
+     switch (repeatMode) {
+       case RepeatMode.one:
+         await _player.seek(Duration.zero);
+@@ -653,7 +703,7 @@ class AudioPlaybackHandler extends BaseAudioHandler
+     _stoppedByUser = true;
+     _loadToken++; // a load still in flight must not start playing
+     await _player.stop();
+-    _sleepTimer?.cancel();
++    cancelSleepTimer();
+   }
+ 
+   Future<void> stopPlayback() async {
+@@ -662,12 +712,29 @@ class AudioPlaybackHandler extends BaseAudioHandler
+     await _player.stop();
+     _queueIndex = -1;
+     mediaItem.add(null);
+-    _sleepTimer?.cancel();
++    cancelSleepTimer();
+   }
+ 
+   @override
+   Future<void> seek(Duration position) => _player.seek(position);
+ 
++  /// Back 10 s (Now Playing, and rewind buttons on headsets and in cars).
++  @override
++  Future<void> rewind() => _seekBy(const Duration(seconds: -10));
++
++  /// Forward 30 s.
++  @override
++  Future<void> fastForward() => _seekBy(const Duration(seconds: 30));
++
++  Future<void> _seekBy(Duration offset) async {
++    if (current?.isLive ?? true) return;
++    final duration = _player.duration;
++    var target = _player.position + offset;
++    if (target < Duration.zero) target = Duration.zero;
++    if (duration != null && target > duration) target = duration;
++    await _player.seek(target);
++  }
++
+   @override
+   Future<void> skipToNext() => _skip(forward: true);
+ 
+@@ -779,21 +846,59 @@ class AudioPlaybackHandler extends BaseAudioHandler
+ 
+   // ------------------------------------------------------------ sleep timer
+ 
++  static const _sleepFade = Duration(seconds: 10);
++
++  /// Bumped whenever the sleep timer changes, so a fade in progress stops.
++  int _sleepGeneration = 0;
++
+   void startSleepTimer(Duration duration) {
+     _sleepTimer?.cancel();
++    sleepAtEndOfItem = false;
++    final generation = ++_sleepGeneration;
+     final endsAt = DateTime.now().add(duration).millisecondsSinceEpoch;
+     sleepTimerEndsAt = DateTime.now().add(duration);
+-    _sleepTimer = Timer(duration, () async {
++    // The volume fades out over the last 10 seconds instead of cutting off.
++    final fadeStart = duration > _sleepFade
++        ? duration - _sleepFade
++        : Duration.zero;
++    _sleepTimer = Timer(fadeStart, () async {
++      await _fadeOutAndPause(generation);
++      if (generation != _sleepGeneration) return;
+       sleepTimerEndsAt = null;
+-      await pause();
+       await _prefs.remove(PrefsService.kSleepTimerEndsAt);
+     });
+     unawaited(_prefs.setInt(PrefsService.kSleepTimerEndsAt, endsAt));
+   }
+ 
++  Future<void> _fadeOutAndPause(int generation) async {
++    final volume = _player.volume;
++    const steps = 20;
++    final step = _sleepFade ~/ steps;
++    try {
++      for (var i = steps - 1; i >= 0; i--) {
++        if (generation != _sleepGeneration || !_player.playing) return;
++        await _player.setVolume(volume * i / steps);
++        await Future<void>.delayed(step);
++      }
++      if (generation == _sleepGeneration) await pause();
++    } finally {
++      await _player.setVolume(volume);
++    }
++  }
++
++  /// Sleep timer option: pause when the current track or episode ends.
++  bool sleepAtEndOfItem = false;
++
++  void sleepAtEnd() {
++    cancelSleepTimer();
++    sleepAtEndOfItem = true;
++  }
++
+   void cancelSleepTimer() {
+     _sleepTimer?.cancel();
++    _sleepGeneration++;
+     sleepTimerEndsAt = null;
++    sleepAtEndOfItem = false;
+     unawaited(_prefs.remove(PrefsService.kSleepTimerEndsAt));
+   }
+ 
+diff --git a/lib/data/audio/equalizer.dart b/lib/data/audio/equalizer.dart
+new file mode 100644
+index 0000000..842e5e6
+--- /dev/null
++++ b/lib/data/audio/equalizer.dart
+@@ -0,0 +1,378 @@
++/// Equalizer and loudness boost for everything the app plays (Android's
++/// audio effects through just_audio). Settings are one for everything, or
++/// one each for music, radio and podcasts, switched by what is playing.
++library;
++
++import 'dart:async';
++import 'dart:convert';
++import 'dart:math' as math;
++
++import 'package:audio_service/audio_service.dart';
++import 'package:flutter/foundation.dart';
++import 'package:just_audio/just_audio.dart';
++
++import '../../core/services/prefs_service.dart';
++
++/// What a setting applies to.
++enum EqTarget {
++  music('Music'),
++  radio('Radio'),
++  podcasts('Podcasts');
++
++  const EqTarget(this.label);
++  final String label;
++
++  /// From the player's MediaItem `kind` extra (track / station / episode).
++  static EqTarget fromKind(Object? kind) => switch (kind) {
++    'station' => EqTarget.radio,
++    'episode' => EqTarget.podcasts,
++    _ => EqTarget.music,
++  };
++}
++
++/// A preset as a curve of (frequency Hz, gain dB) points, so it fits
++/// whatever bands the phone's equalizer has.
++class EqPreset {
++  const EqPreset(this.id, this.label, this.points);
++
++  final String id;
++  final String label;
++  final List<(double, double)> points;
++
++  /// Gain at [hz], interpolated on a log-frequency scale.
++  double gainAt(double hz) {
++    if (points.isEmpty) return 0;
++    if (hz <= points.first.$1) return points.first.$2;
++    if (hz >= points.last.$1) return points.last.$2;
++    for (var i = 1; i < points.length; i++) {
++      final (f1, g1) = points[i];
++      if (hz > f1) continue;
++      final (f0, g0) = points[i - 1];
++      final t = (math.log(hz) - math.log(f0)) / (math.log(f1) - math.log(f0));
++      return g0 + (g1 - g0) * t;
++    }
++    return points.last.$2;
++  }
++
++  static const flat = EqPreset('flat', 'Flat', [(60.0, 0.0), (16000.0, 0.0)]);
++
++  static const all = <EqPreset>[
++    flat,
++    EqPreset('bass', 'Bass boost', [
++      (60.0, 6.0),
++      (150.0, 4.0),
++      (400.0, 1.0),
++      (1000.0, 0.0),
++      (16000.0, 0.0),
++    ]),
++    EqPreset('less-bass', 'Less bass', [
++      (60.0, -6.0),
++      (150.0, -4.0),
++      (400.0, -1.0),
++      (1000.0, 0.0),
++      (16000.0, 0.0),
++    ]),
++    EqPreset('treble', 'Treble boost', [
++      (60.0, 0.0),
++      (2000.0, 0.0),
++      (5000.0, 3.0),
++      (10000.0, 5.0),
++      (16000.0, 6.0),
++    ]),
++    EqPreset('voice', 'Voice', [
++      (60.0, -4.0),
++      (200.0, -2.0),
++      (1000.0, 2.0),
++      (3000.0, 4.0),
++      (8000.0, 2.0),
++      (16000.0, 0.0),
++    ]),
++    EqPreset('rock', 'Rock', [
++      (60.0, 5.0),
++      (200.0, 3.0),
++      (800.0, -1.0),
++      (2500.0, 2.0),
++      (8000.0, 4.0),
++      (16000.0, 4.0),
++    ]),
++    EqPreset('pop', 'Pop', [
++      (60.0, -1.0),
++      (250.0, 2.0),
++      (1000.0, 4.0),
++      (4000.0, 2.0),
++      (16000.0, -1.0),
++    ]),
++    EqPreset('jazz', 'Jazz', [
++      (60.0, 3.0),
++      (250.0, 2.0),
++      (1000.0, -1.0),
++      (4000.0, 2.0),
++      (16000.0, 3.0),
++    ]),
++    EqPreset('classical', 'Classical', [
++      (60.0, 4.0),
++      (250.0, 2.0),
++      (1000.0, 0.0),
++      (4000.0, 2.0),
++      (16000.0, 4.0),
++    ]),
++    EqPreset('electronic', 'Electronic', [
++      (60.0, 5.0),
++      (250.0, 3.0),
++      (1000.0, 0.0),
++      (4000.0, 2.0),
++      (10000.0, 4.0),
++      (16000.0, 5.0),
++    ]),
++  ];
++
++  static EqPreset? byId(String id) {
++    for (final p in all) {
++      if (p.id == id) return p;
++    }
++    return null;
++  }
++}
++
++/// One equalizer setting. [preset] is a preset id or `custom`, in which
++/// case [gains] holds the dB of each band.
++@immutable
++class EqSettings {
++  const EqSettings({
++    this.enabled = false,
++    this.preset = 'flat',
++    this.gains = const [],
++    this.loudness = 0,
++  });
++
++  static const custom = 'custom';
++
++  final bool enabled;
++  final String preset;
++  final List<double> gains;
++
++  /// Loudness boost in dB (0 = off).
++  final double loudness;
++
++  /// dB for each band centred at [centresHz].
++  List<double> gainsFor(List<double> centresHz) {
++    if (preset == custom) {
++      return [
++        for (var i = 0; i < centresHz.length; i++)
++          i < gains.length ? gains[i] : 0,
++      ];
++    }
++    final p = EqPreset.byId(preset) ?? EqPreset.flat;
++    return [for (final hz in centresHz) p.gainAt(hz)];
++  }
++
++  EqSettings copyWith({
++    bool? enabled,
++    String? preset,
++    List<double>? gains,
++    double? loudness,
++  }) => EqSettings(
++    enabled: enabled ?? this.enabled,
++    preset: preset ?? this.preset,
++    gains: gains ?? this.gains,
++    loudness: loudness ?? this.loudness,
++  );
++
++  Map<String, Object?> toJson() => {
++    'enabled': enabled,
++    'preset': preset,
++    'gains': gains,
++    'loudness': loudness,
++  };
++
++  static EqSettings fromJson(Object? j) {
++    if (j is! Map) return const EqSettings();
++    final gains = j['gains'];
++    return EqSettings(
++      enabled: j['enabled'] == true,
++      preset: j['preset'] is String ? j['preset'] as String : 'flat',
++      gains: gains is List
++          ? [
++              for (final g in gains)
++                if (g is num) g.toDouble(),
++            ]
++          : const [],
++      loudness: j['loudness'] is num ? (j['loudness'] as num).toDouble() : 0,
++    );
++  }
++}
++
++/// The phone's bands: centre frequencies and the gain range.
++class EqBands {
++  const EqBands({
++    required this.centresHz,
++    required this.minDb,
++    required this.maxDb,
++  });
++
++  final List<double> centresHz;
++  final double minDb;
++  final double maxDb;
++}
++
++class EqualizerController extends ChangeNotifier {
++  EqualizerController({
++    required PrefsService prefs,
++    AndroidEqualizer? equalizer,
++    AndroidLoudnessEnhancer? loudness,
++  }) : _prefs = prefs,
++       _eq = equalizer,
++       _loudness = loudness {
++    _load();
++  }
++
++  final PrefsService _prefs;
++  final AndroidEqualizer? _eq;
++  final AndroidLoudnessEnhancer? _loudness;
++
++  /// False where the platform has no equalizer (iOS, tests).
++  bool get available => _eq != null;
++
++  bool _sameForAll = true;
++  bool get sameForAll => _sameForAll;
++
++  EqSettings _all = const EqSettings();
++  final Map<EqTarget, EqSettings> _byTarget = {};
++
++  /// What is playing now (decides which setting is applied).
++  EqTarget get active => _active;
++  EqTarget _active = EqTarget.music;
++
++  EqSettings settingsFor(EqTarget target) =>
++      _sameForAll ? _all : (_byTarget[target] ?? const EqSettings());
++
++  /// The bands, once the player has loaded something (Android creates the
++  /// equalizer with the first audio); null until then or without one.
++  Future<EqBands?> bands() async {
++    final eq = _eq;
++    if (eq == null) return null;
++    try {
++      final p = await eq.parameters.timeout(const Duration(seconds: 3));
++      return EqBands(
++        centresHz: [for (final b in p.bands) b.centerFrequency],
++        minDb: p.minDecibels,
++        maxDb: p.maxDecibels,
++      );
++    } catch (_) {
++      return null;
++    }
++  }
++
++  /// Switches the applied setting as the player moves between music,
++  /// radio and podcasts.
++  StreamSubscription<MediaItem?> follow(Stream<MediaItem?> items) =>
++      items.listen((item) {
++        if (item == null) return;
++        final target = EqTarget.fromKind(item.extras?['kind']);
++        if (target == _active) return;
++        _active = target;
++        notifyListeners();
++        if (!_sameForAll) _schedule();
++      });
++
++  /// [persist] false for in-between values (a slider being dragged).
++  Future<void> update(
++    EqTarget target,
++    EqSettings settings, {
++    bool persist = true,
++  }) async {
++    if (_sameForAll) {
++      _all = settings;
++    } else {
++      _byTarget[target] = settings;
++    }
++    notifyListeners();
++    if (persist) await _save();
++    if (_sameForAll || target == _active) _schedule();
++  }
++
++  Future<void> setSameForAll(bool same) async {
++    if (same == _sameForAll) return;
++    if (!same) {
++      // Start each kind from the shared setting.
++      for (final t in EqTarget.values) {
++        _byTarget[t] ??= _all;
++      }
++    } else {
++      _all = settingsFor(_active);
++    }
++    _sameForAll = same;
++    notifyListeners();
++    await _save();
++    _schedule();
++  }
++
++  // ---------------------------------------------------------------- apply
++
++  Future<void> _applying = Future.value();
++  bool _applyQueued = false;
++
++  /// Applies in order, at most one waiting (it reads the latest settings,
++  /// so a dragged slider doesn't pile up calls). An equalizer that isn't
++  /// created yet is applied as soon as the player loads something.
++  void _schedule() {
++    if (_applyQueued) return;
++    _applyQueued = true;
++    _applying = _applying.then((_) {
++      _applyQueued = false;
++      return _apply();
++    }).catchError((Object _) {});
++  }
++
++  Future<void> _apply() async {
++    final eq = _eq;
++    if (eq == null) return;
++    final s = settingsFor(_active);
++    await eq.setEnabled(s.enabled);
++    final loud = _loudness;
++    if (loud != null) {
++      await loud.setEnabled(s.enabled && s.loudness > 0);
++      await loud.setTargetGain(s.loudness);
++    }
++    if (!s.enabled) return;
++    final p = await eq.parameters;
++    final gains = s.gainsFor([for (final b in p.bands) b.centerFrequency]);
++    for (var i = 0; i < p.bands.length; i++) {
++      await p.bands[i].setGain(
++        gains[i].clamp(p.minDecibels, p.maxDecibels).toDouble(),
++      );
++    }
++  }
++
++  // ---------------------------------------------------------------- storage
++
++  void _load() {
++    final raw = _prefs.getString(PrefsService.kEqualizer);
++    if (raw != null) {
++      try {
++        final j = jsonDecode(raw);
++        if (j is Map) {
++          _sameForAll = j['same'] != false;
++          _all = EqSettings.fromJson(j['all']);
++          for (final t in EqTarget.values) {
++            if (j[t.name] != null) {
++              _byTarget[t] = EqSettings.fromJson(j[t.name]);
++            }
++          }
++        }
++      } catch (_) {
++        /* unreadable: start flat */
++      }
++    }
++    _schedule();
++  }
++
++  Future<void> _save() => _prefs.setString(
++    PrefsService.kEqualizer,
++    jsonEncode({
++      'same': _sameForAll,
++      'all': _all.toJson(),
++      for (final e in _byTarget.entries) e.key.name: e.value.toJson(),
++    }),
++  );
++}
+diff --git a/lib/data/repositories/podcast_repository.dart b/lib/data/repositories/podcast_repository.dart
+index e7637be..35b1af1 100755
+--- a/lib/data/repositories/podcast_repository.dart
++++ b/lib/data/repositories/podcast_repository.dart
+@@ -165,6 +165,26 @@ class PodcastRepository {
+     return rows;
+   }
+ 
++  /// Unplayed episodes of the shows you follow, newest first.
++  Stream<List<Episode>> watchNewEpisodes({int limit = 100}) {
++    final query =
++        _db.select(_db.episodes).join([
++            innerJoin(
++              _db.podcasts,
++              _db.podcasts.id.equalsExp(_db.episodes.podcastId),
++            ),
++          ])
++          ..where(
++            _db.podcasts.subscribedMs.isBiggerThanValue(0) &
++                _db.episodes.completed.equals(false),
++          )
++          ..orderBy([OrderingTerm.desc(_db.episodes.publishMs)])
++          ..limit(limit);
++    return query.watch().map(
++      (rows) => rows.map((r) => r.readTable(_db.episodes)).toList(),
++    );
++  }
++
+   Stream<List<Episode>> watchDownloaded() =>
+       (_db.select(_db.episodes)
+             ..where(
+@@ -215,6 +235,15 @@ class PodcastRepository {
+     )..where((e) => e.id.equals(episodeId))).write(companion);
+   }
+ 
++  /// "Mark as played" / "Mark as unplayed": either way the episode starts
++  /// from the beginning next time.
++  Future<void> setPlayed(int episodeId, bool played) async {
++    await setPosition(episodeId, 0, completed: played);
++    await (_db.delete(
++      _db.playbackPositions,
++    )..where((p) => p.key.equals('episode:$episodeId'))).go();
++  }
++
+   Future<void> deleteEpisode(int episodeId, {String? filePath}) async {
+     await (_db.delete(_db.episodes)..where((e) => e.id.equals(episodeId))).go();
+   }
+diff --git a/lib/data/repositories/station_repository.dart b/lib/data/repositories/station_repository.dart
+index aa95a03..de9f0b5 100755
+--- a/lib/data/repositories/station_repository.dart
++++ b/lib/data/repositories/station_repository.dart
+@@ -121,6 +121,20 @@ class StationRepository {
+             ..orderBy([(s) => OrderingTerm.asc(s.name)]))
+           .get();
+ 
++  /// Stations you played lately that aren't favorites or your own,
++  /// most recent first.
++  Stream<List<Station>> watchRecentlyPlayed({int limit = 8}) =>
++      (_db.select(_db.stations)
++            ..where(
++              (s) =>
++                  s.lastPlayedMs.isNotNull() &
++                  s.favorite.equals(false) &
++                  s.source.equals('custom').not(),
++            )
++            ..orderBy([(s) => OrderingTerm.desc(s.lastPlayedMs)])
++            ..limit(limit))
++          .watch();
++
+   Stream<List<Station>> watchByTag(String tag) {
+     final q = '%${tag.toLowerCase()}%';
+     return (_db.select(_db.stations)
+diff --git a/lib/data/repositories/track_repository.dart b/lib/data/repositories/track_repository.dart
+index 907db63..768d080 100755
+--- a/lib/data/repositories/track_repository.dart
++++ b/lib/data/repositories/track_repository.dart
+@@ -233,6 +233,15 @@ class TrackRepository {
+     _db.playlists,
+   )..orderBy([(t) => OrderingTerm.asc(t.name)])).get();
+ 
++  /// Track ids in each playlist (for "already in it" marks).
++  Future<Map<int, Set<int>>> playlistMembership() async {
++    final out = <int, Set<int>>{};
++    for (final i in await _db.select(_db.playlistItems).get()) {
++      (out[i.playlistId] ??= <int>{}).add(i.trackId);
++    }
++    return out;
++  }
++
+   Future<void> addToPlaylist(int playlistId, int trackId) async {
+     final existing =
+         await (_db.select(_db.playlistItems)..where(
+diff --git a/lib/data/scanner/music_scanner.dart b/lib/data/scanner/music_scanner.dart
+index 4079a54..42ea536 100755
+--- a/lib/data/scanner/music_scanner.dart
++++ b/lib/data/scanner/music_scanner.dart
+@@ -247,8 +247,14 @@ class MusicScanner {
+         p.join((await _storage.cacheDir()).path, 'covers'),
+       );
+       if (!coversDir.existsSync()) coversDir.createSync(recursive: true);
++      final youtubeCovers = p.join(
++        (await _storage.cacheDir()).path,
++        AppConstants.youtubeCoversDirName,
++      );
+       for (final s in parsedByPath.values) {
+-        final coverPath = await _cacheCover(coversDir, s.path);
++        final coverPath =
++            await _cacheCover(coversDir, s.path) ??
++            youtubeCoverFor(s.path, youtubeCovers);
+         if (coverPath != null) {
+           s.metadata = TrackMetadata(
+             title: s.metadata.title,
+@@ -357,6 +363,17 @@ class MusicScanner {
+   }
+ }
+ 
++final _youtubeId = RegExp(r'\[([A-Za-z0-9_-]{11})\](?: \(\d+\))?\.[^.]+$');
++
++/// The cover saved with a YouTube download (`Title [<id>].m4a`), for
++/// formats yt-dlp can't write a picture into (opus, webm).
++String? youtubeCoverFor(String audioPath, String coversDir) {
++  final m = _youtubeId.firstMatch(p.basename(audioPath));
++  if (m == null) return null;
++  final cover = File(p.join(coversDir, '${m.group(1)}.jpg'));
++  return cover.existsSync() ? cover.path : null;
++}
++
+ /// True when any part of [path] below [root] starts with a dot.
+ bool isHiddenUnder(String path, String root) =>
+     p.split(p.relative(path, from: root)).any((part) => part.startsWith('.'));
+diff --git a/lib/features/downloads/application/download_queue.dart b/lib/features/downloads/application/download_queue.dart
+index cc158ef..551d2f0 100755
+--- a/lib/features/downloads/application/download_queue.dart
++++ b/lib/features/downloads/application/download_queue.dart
+@@ -10,6 +10,7 @@ import 'dart:io';
+ import 'package:flutter_riverpod/flutter_riverpod.dart';
+ import 'package:path/path.dart' as p;
+ 
++import '../../../core/constants.dart';
+ import '../../../core/services/background_work.dart';
+ import '../../../core/services/prefs_service.dart';
+ import '../../../main.dart'
+@@ -49,6 +50,9 @@ class DownloadDirs {
+   /// yt-dlp works here (temp files, thumbnails); finished audio is then
+   /// moved to [youtube] / [soundcloud].
+   String stagingFor(String runId) => '$temp/staging/$runId';
++
++  /// YouTube covers (`<id>.jpg`), read by the music scanner.
++  String get youtubeCovers => '$temp/${AppConstants.youtubeCoversDirName}';
+ }
+ 
+ final downloadDirsProvider = FutureProvider<DownloadDirs>((ref) async {
+@@ -381,6 +385,7 @@ class DownloadJob {
+           format: job.format,
+           formatId: job.formatId,
+           wholePlaylist: job.wholePlaylist,
++          coversDir: dirs.youtubeCovers,
+         ),
+       );
+   }
+@@ -1175,6 +1180,7 @@ class DownloadQueueNotifier extends Notifier<List<DownloadJob>> {
+               format: job.format,
+               wholePlaylist: false,
+               filenamePrefix: '${'$n'.padLeft(width, '0')} - ',
++              coversDir: dirs.youtubeCovers,
+             ),
+             dirs: dirs,
+             // Staging already contains "<folder>/…": move relative to the
+diff --git a/lib/features/downloads/domain/ytdlp_args.dart b/lib/features/downloads/domain/ytdlp_args.dart
+index dacecb0..74a64cf 100755
+--- a/lib/features/downloads/domain/ytdlp_args.dart
++++ b/lib/features/downloads/domain/ytdlp_args.dart
+@@ -77,6 +77,7 @@ class YtDlpArgs {
+     String? formatId,
+     bool wholePlaylist = false,
+     String filenamePrefix = '',
++    String? coversDir,
+   }) {
+     final selector =
+         formatId ??
+@@ -112,11 +113,35 @@ class YtDlpArgs {
+       '-x',
+       ...convert,
+       '--embed-metadata',
+-      if (embedThumb) ...['--embed-thumbnail', '--convert-thumbnails', 'jpg'],
++      ...coverArgs(coversDir: coversDir, embed: embedThumb),
+       if (!wholePlaylist) '--no-playlist' else '--yes-playlist',
+     ];
+   }
+ 
++  /// ffmpeg options for the thumbnail: a centred square crop (album art
++  /// shape; art tracks are a square picture inside a 16:9 frame), JPEG.
++  static const squareCoverPpa =
++      'ThumbnailsConvertor+ffmpeg_o:-c:v mjpeg -qmin 1 -qscale:v 1 '
++      '-vf crop="\'if(gt(ih,iw),iw,ih)\':\'if(gt(iw,ih),ih,iw)\'"';
++
++  /// The video thumbnail as a square JPEG cover: kept in [coversDir] as
++  /// `<id>.jpg` (every format; the library shows it) and, when [embed],
++  /// also written into the file (mp3 / m4a: ffmpeg can do those alone).
++  static List<String> coverArgs({String? coversDir, required bool embed}) => [
++    if (coversDir != null) ...[
++      '--write-thumbnail',
++      '-o',
++      'thumbnail:$coversDir/%(id)s.%(ext)s',
++    ],
++    if (coversDir != null || embed) ...[
++      '--convert-thumbnails',
++      'jpg',
++      '--ppa',
++      squareCoverPpa,
++    ],
++    if (embed) '--embed-thumbnail',
++  ];
++
+   // --------------------------------------------------------------- SoundCloud
+ 
+   /// True for `soundcloud.com/<user>` (one path segment, not a reserved page).
+diff --git a/lib/features/files/presentation/files_tab.dart b/lib/features/files/presentation/files_tab.dart
+index 44d37cf..97a41d3 100755
+--- a/lib/features/files/presentation/files_tab.dart
++++ b/lib/features/files/presentation/files_tab.dart
+@@ -27,6 +27,7 @@ import '../../../main.dart'
+ import '../../downloads/presentation/downloads_tab.dart';
+ import '../../music/application/music_providers.dart';
+ import '../../player/application/player_providers.dart';
++import '../../podcasts/application/podcast_providers.dart';
+ import '../application/file_deletion.dart';
+ import '../application/file_ops.dart';
+ import '../application/file_sync.dart';
+@@ -372,6 +373,19 @@ class _FilesTabState extends ConsumerState<FilesTab> {
+     );
+   }
+ 
++  /// Follows the shows in an OPML export from another podcast app.
++  Future<void> _importOpml(FileEntry e) async {
++    showSnack(context, 'Importing podcasts…');
++    try {
++      final result = await ref
++          .read(podcastServiceProvider)
++          .importOpml(await File(e.path).readAsString());
++      if (mounted) showSnack(context, opmlImportSummary(result));
++    } catch (err) {
++      if (mounted) showSnack(context, "Couldn't import ${e.name}: $err");
++    }
++  }
++
+   /// One entry's actions: the ⋮ button and right-click show the same list.
+   List<ItemAction> _entryActions(BuildContext anchor, FileEntry e) => [
+     if (e.isDir) ItemAction(Icons.folder_open, 'Open', () => _open(e.path)),
+@@ -393,6 +407,8 @@ class _FilesTabState extends ConsumerState<FilesTab> {
+       'Select',
+       () => _selection.toggle(e.path),
+     ),
++    if (e.ext == '.opml')
++      ItemAction(Icons.podcasts, 'Import podcasts', () => _importOpml(e)),
+     if (!e.isDir)
+       ItemAction(Icons.share_outlined, 'Share', () => _share(anchor, [e.path])),
+     ItemAction(Icons.drive_file_rename_outline, 'Rename', () => _rename(e)),
+diff --git a/lib/features/music/application/music_providers.dart b/lib/features/music/application/music_providers.dart
+index 4870521..fbb9b94 100755
+--- a/lib/features/music/application/music_providers.dart
++++ b/lib/features/music/application/music_providers.dart
+@@ -24,6 +24,22 @@ final playlistsProvider = StreamProvider<List<Playlist>>(
+   (ref) => ref.watch(trackRepositoryProvider).watchPlaylists(),
+ );
+ 
++/// The playlist songs were last added to, offered first and as a one-tap
++/// "Add to …" in song menus.
++final lastPlaylistIdProvider = StateProvider<int?>((ref) {
++  final id = ref
++      .watch(prefsProvider)
++      .getInt(PrefsService.kLastPlaylistId, fallback: -1);
++  return id < 0 ? null : id;
++});
++
++final lastPlaylistProvider = Provider<Playlist?>((ref) {
++  final id = ref.watch(lastPlaylistIdProvider);
++  if (id == null) return null;
++  final all = ref.watch(playlistsProvider).valueOrNull ?? const <Playlist>[];
++  return all.where((pl) => pl.id == id).firstOrNull;
++});
++
+ final playlistTracksProvider = StreamProvider.family<List<Track>, int>(
+   (ref, id) => ref.watch(trackRepositoryProvider).watchPlaylistTracks(id),
+ );
+diff --git a/lib/features/music/presentation/music_detail_screens.dart b/lib/features/music/presentation/music_detail_screens.dart
+index 9575087..ec56578 100755
+--- a/lib/features/music/presentation/music_detail_screens.dart
++++ b/lib/features/music/presentation/music_detail_screens.dart
+@@ -94,11 +94,19 @@ class TrackListScreen extends ConsumerWidget {
+   }
+ }
+ 
+-/// Playlist: play, reorder (drag), remove songs, rename, delete.
++/// Playlist: play, add songs, reorder (drag), remove songs, rename, delete.
+ class PlaylistScreen extends ConsumerWidget {
+   const PlaylistScreen({super.key, required this.playlist});
+   final Playlist playlist;
+ 
++  void _addSongs(BuildContext context, String name) => Navigator.of(context)
++      .push(
++        MaterialPageRoute<void>(
++          builder: (_) =>
++              AddSongsScreen(playlistId: playlist.id, playlistName: name),
++        ),
++      );
++
+   @override
+   Widget build(BuildContext context, WidgetRef ref) {
+     final repo = ref.read(trackRepositoryProvider);
+@@ -117,6 +125,11 @@ class PlaylistScreen extends ConsumerWidget {
+       appBar: AppBar(
+         title: Text(name),
+         actions: [
++          IconButton(
++            tooltip: 'Add songs',
++            icon: const Icon(Icons.playlist_add),
++            onPressed: () => _addSongs(context, name),
++          ),
+           Builder(
+             builder: (buttonContext) => IconButton(
+               tooltip: 'Share playlist',
+@@ -171,10 +184,14 @@ class PlaylistScreen extends ConsumerWidget {
+         error: (e, _) => ErrorState(message: '$e'),
+         data: (list) {
+           if (list.isEmpty) {
+-            return const EmptyState(
++            return EmptyState(
+               icon: Icons.playlist_add,
+               title: 'Empty playlist',
+-              message: 'Use "Add to playlist" from a song\'s menu.',
++              message:
++                  'Pick songs from your library, or use "Add to playlist" '
++                  'from any song\'s menu.',
++              actionLabel: 'Add songs',
++              onAction: () => _addSongs(context, name),
+             );
+           }
+           return Column(
+@@ -215,6 +232,146 @@ class PlaylistScreen extends ConsumerWidget {
+ }
+ 
+ /// Folders scanned for music in addition to the app's own folders.
++/// Library songs with check boxes and search, to add several to a
++/// playlist at once. Songs already in it are shown ticked.
++class AddSongsScreen extends ConsumerStatefulWidget {
++  const AddSongsScreen({
++    super.key,
++    required this.playlistId,
++    required this.playlistName,
++  });
++
++  final int playlistId;
++  final String playlistName;
++
++  @override
++  ConsumerState<AddSongsScreen> createState() => _AddSongsScreenState();
++}
++
++class _AddSongsScreenState extends ConsumerState<AddSongsScreen> {
++  final _search = TextEditingController();
++  final _picked = <int>{};
++  String _query = '';
++
++  @override
++  void dispose() {
++    _search.dispose();
++    super.dispose();
++  }
++
++  static bool _matches(Track t, String q) =>
++      q.isEmpty ||
++      trackTitle(t).toLowerCase().contains(q) ||
++      (t.artist?.toLowerCase().contains(q) ?? false) ||
++      (t.album?.toLowerCase().contains(q) ?? false);
++
++  Future<void> _add(List<Track> tracks) async {
++    await addTracksToPlaylist(
++      context,
++      ref,
++      tracks,
++      widget.playlistId,
++      widget.playlistName,
++    );
++    if (mounted) Navigator.pop(context);
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    final all = ref.watch(tracksProvider).valueOrNull;
++    final inPlaylist = {
++      for (final t
++          in ref.watch(playlistTracksProvider(widget.playlistId)).valueOrNull ??
++              const <Track>[])
++        t.id,
++    };
++    final q = _query.trim().toLowerCase();
++    final shown = [
++      for (final t in all ?? const <Track>[])
++        if (_matches(t, q)) t,
++    ];
++    final picked = [
++      for (final t in all ?? const <Track>[])
++        if (_picked.contains(t.id)) t,
++    ];
++
++    return Scaffold(
++      appBar: AppBar(
++        title: Text('Add to "${widget.playlistName}"'),
++        bottom: PreferredSize(
++          preferredSize: const Size.fromHeight(60),
++          child: Padding(
++            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
++            child: TextField(
++              controller: _search,
++              onChanged: (v) => setState(() => _query = v),
++              textInputAction: TextInputAction.search,
++              decoration: InputDecoration(
++                isDense: true,
++                filled: true,
++                hintText: 'Search songs, artists, albums',
++                prefixIcon: const Icon(Icons.search),
++                border: OutlineInputBorder(
++                  borderRadius: BorderRadius.circular(28),
++                  borderSide: BorderSide.none,
++                ),
++              ),
++            ),
++          ),
++        ),
++      ),
++      body: all == null
++          ? centeredSpinner
++          : shown.isEmpty
++          ? const EmptyState(icon: Icons.search_off, title: 'No songs found')
++          : ListView.builder(
++              itemCount: shown.length,
++              itemBuilder: (context, i) {
++                final t = shown[i];
++                final already = inPlaylist.contains(t.id);
++                return CheckboxListTile(
++                  value: already || _picked.contains(t.id),
++                  onChanged: already
++                      ? null
++                      : (v) => setState(
++                          () => v == true
++                              ? _picked.add(t.id)
++                              : _picked.remove(t.id),
++                        ),
++                  secondary: Artwork(source: t.coverPath, size: 40),
++                  title: Text(
++                    trackTitle(t),
++                    maxLines: 1,
++                    overflow: TextOverflow.ellipsis,
++                  ),
++                  subtitle: Text(
++                    already
++                        ? 'Already in the playlist'
++                        : t.artist ?? 'Unknown artist',
++                    maxLines: 1,
++                    overflow: TextOverflow.ellipsis,
++                  ),
++                );
++              },
++            ),
++      bottomNavigationBar: SafeArea(
++        child: Padding(
++          padding: const EdgeInsets.all(12),
++          child: FilledButton.icon(
++            onPressed: picked.isEmpty ? null : () => _add(picked),
++            icon: const Icon(Icons.playlist_add),
++            label: Text(
++              picked.isEmpty
++                  ? 'Tick the songs to add'
++                  : 'Add ${songCount(picked.length)}',
++            ),
++          ),
++        ),
++      ),
++    );
++  }
++}
++
+ class ScanFoldersScreen extends ConsumerStatefulWidget {
+   const ScanFoldersScreen({super.key});
+ 
+diff --git a/lib/features/music/presentation/track_widgets.dart b/lib/features/music/presentation/track_widgets.dart
+index 233d464..5197883 100755
+--- a/lib/features/music/presentation/track_widgets.dart
++++ b/lib/features/music/presentation/track_widgets.dart
+@@ -5,12 +5,14 @@ library;
+ import 'package:flutter/material.dart';
+ import 'package:flutter_riverpod/flutter_riverpod.dart';
+ 
++import '../../../core/services/prefs_service.dart';
+ import '../../../core/share/share_content.dart';
+ import '../../../core/ui/action_menu.dart';
+ import '../../../core/ui/common.dart';
+ import '../../../core/ui/share_feedback.dart';
+ import '../../../data/db/app_database.dart';
+-import '../../../main.dart' show audioHandlerProvider, trackRepositoryProvider;
++import '../../../main.dart'
++    show audioHandlerProvider, prefsProvider, trackRepositoryProvider;
+ import '../../files/presentation/delete_with_undo.dart';
+ import '../../player/application/player_providers.dart';
+ import '../application/music_providers.dart';
+@@ -70,38 +72,47 @@ List<ItemAction> trackActions(
+   WidgetRef ref,
+   Track track, {
+   List<ItemAction> extra = const [],
+-}) => [
+-  ItemAction(Icons.playlist_play, 'Play next', () async {
+-    await playTracksNext(ref, [track]);
+-    if (context.mounted) showSnack(context, 'Playing next');
+-  }),
+-  ItemAction(Icons.queue_music, 'Add to queue', () async {
+-    await enqueueTracks(ref, [track]);
+-    if (context.mounted) showSnack(context, 'Added to queue');
+-  }),
+-  ItemAction(
+-    Icons.playlist_add,
+-    'Add to playlist',
+-    () => showAddToPlaylist(context, ref, [track]),
+-  ),
+-  ItemAction(
+-    Icons.share_outlined,
+-    'Share',
+-    () => shareWithFeedback(context, shareTracks([track])),
+-  ),
+-  ItemAction(
+-    Icons.info_outline,
+-    'Details',
+-    () => TrackTile.showInfo(context, track),
+-  ),
+-  ...extra,
+-  ItemAction(
+-    Icons.delete_outline,
+-    'Delete from device',
+-    () => deleteTracks(context, ref, [track]),
+-    destructive: true,
+-  ),
+-];
++}) {
++  final last = ref.read(lastPlaylistProvider);
++  return [
++    ItemAction(Icons.playlist_play, 'Play next', () async {
++      await playTracksNext(ref, [track]);
++      if (context.mounted) showSnack(context, 'Playing next');
++    }),
++    ItemAction(Icons.queue_music, 'Add to queue', () async {
++      await enqueueTracks(ref, [track]);
++      if (context.mounted) showSnack(context, 'Added to queue');
++    }),
++    if (last != null)
++      ItemAction(
++        Icons.playlist_add_check,
++        'Add to "${last.name}"',
++        () => addTracksToPlaylist(context, ref, [track], last.id, last.name),
++      ),
++    ItemAction(
++      Icons.playlist_add,
++      'Add to playlist…',
++      () => showAddToPlaylist(context, ref, [track]),
++    ),
++    ItemAction(
++      Icons.share_outlined,
++      'Share',
++      () => shareWithFeedback(context, shareTracks([track])),
++    ),
++    ItemAction(
++      Icons.info_outline,
++      'Details',
++      () => TrackTile.showInfo(context, track),
++    ),
++    ...extra,
++    ItemAction(
++      Icons.delete_outline,
++      'Delete from device',
++      () => deleteTracks(context, ref, [track]),
++      destructive: true,
++    ),
++  ];
++}
+ 
+ class TrackTile extends ConsumerWidget {
+   const TrackTile({
+@@ -255,64 +266,119 @@ Future<void> showAddToPlaylist(
+ ) async {
+   if (tracks.isEmpty) return;
+   final repo = ref.read(trackRepositoryProvider);
+-  final playlists = await repo.playlists();
++  final members = await repo.playlistMembership();
++  final lastId = ref.read(lastPlaylistIdProvider);
++  // The playlist used last comes first; the rest by name.
++  final byName = await repo.playlists();
++  final playlists = [
++    ...byName.where((pl) => pl.id == lastId),
++    ...byName.where((pl) => pl.id != lastId),
++  ];
+   if (!context.mounted) return;
++  final ids = {for (final t in tracks) t.id};
++
++  Widget playlistTile(BuildContext ctx, Playlist pl) {
++    final inIt = members[pl.id] ?? const <int>{};
++    final all = inIt.containsAll(ids);
++    return ListTile(
++      leading: Icon(pl.id == lastId ? Icons.history : Icons.queue_music),
++      title: Text(pl.name),
++      subtitle: Text(
++        all
++            ? '${songCount(inIt.length)} · already in it'
++            : songCount(inIt.length),
++      ),
++      trailing: all ? const Icon(Icons.check) : null,
++      onTap: () => Navigator.pop(ctx, pl.id),
++    );
++  }
++
+   final picked = await showModalBottomSheet<int>(
+     context: context,
+     showDragHandle: true,
++    isScrollControlled: true,
+     builder: (ctx) => SafeArea(
+-      child: ListView(
+-        shrinkWrap: true,
+-        children: [
+-          Padding(
+-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+-            child: Text(
+-              'Add ${songCount(tracks.length)} to…',
+-              style: Theme.of(ctx).textTheme.titleMedium,
++      child: ConstrainedBox(
++        constraints: BoxConstraints(
++          maxHeight: MediaQuery.sizeOf(ctx).height * 0.7,
++        ),
++        child: ListView(
++          shrinkWrap: true,
++          children: [
++            Padding(
++              padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
++              child: Text(
++                'Add ${songCount(tracks.length)} to…',
++                style: Theme.of(ctx).textTheme.titleMedium,
++              ),
+             ),
+-          ),
+-          ListTile(
+-            leading: const Icon(Icons.add),
+-            title: const Text('New playlist'),
+-            onTap: () => Navigator.pop(ctx, -1),
+-          ),
+-          for (final pl in playlists)
+             ListTile(
+-              leading: const Icon(Icons.queue_music),
+-              title: Text(pl.name),
+-              onTap: () => Navigator.pop(ctx, pl.id),
++              leading: const Icon(Icons.add),
++              title: const Text('New playlist'),
++              onTap: () => Navigator.pop(ctx, -1),
+             ),
+-        ],
++            for (final pl in playlists) playlistTile(ctx, pl),
++          ],
++        ),
+       ),
+     ),
+   );
+   if (picked == null || !context.mounted) return;
+-  var playlistId = picked;
+-  var playlistName =
+-      playlists.where((p) => p.id == picked).firstOrNull?.name ?? '';
+-  if (picked == -1) {
+-    final name = await textInputDialog(
+-      context,
+-      title: 'New playlist',
+-      hint: 'Name',
+-      confirmLabel: 'Create',
+-    );
+-    if (name == null) return;
+-    try {
+-      playlistId = await repo.createPlaylist(name);
+-      playlistName = name;
+-    } catch (_) {
+-      if (context.mounted)
+-        showSnack(context, 'A playlist named "$name" exists');
+-      return;
+-    }
++  if (picked != -1) {
++    final pl = playlists.firstWhere((p) => p.id == picked);
++    await addTracksToPlaylist(context, ref, tracks, pl.id, pl.name);
++    return;
+   }
+-  for (final t in tracks) {
+-    await repo.addToPlaylist(playlistId, t.id);
++  final name = await textInputDialog(
++    context,
++    title: 'New playlist',
++    hint: 'Name',
++    confirmLabel: 'Create',
++  );
++  if (name == null || !context.mounted) return;
++  final int playlistId;
++  try {
++    playlistId = await repo.createPlaylist(name);
++  } catch (_) {
++    if (context.mounted) showSnack(context, 'A playlist named "$name" exists');
++    return;
+   }
+-  if (context.mounted) {
+-    showSnack(context, 'Added ${songCount(tracks.length)} to "$playlistName"');
++  if (!context.mounted) return;
++  await addTracksToPlaylist(context, ref, tracks, playlistId, name);
++}
++
++/// Adds [tracks] (skipping songs already there) and remembers the playlist
++/// for the one-tap "Add to …" in song menus.
++Future<void> addTracksToPlaylist(
++  BuildContext context,
++  WidgetRef ref,
++  List<Track> tracks,
++  int playlistId,
++  String playlistName,
++) async {
++  final repo = ref.read(trackRepositoryProvider);
++  final members = await repo.playlistMembership();
++  final already = members[playlistId] ?? const <int>{};
++  final added = [
++    for (final t in tracks)
++      if (!already.contains(t.id)) t,
++  ];
++  for (final t in added) {
++    await repo.addToPlaylist(playlistId, t.id);
+   }
++  ref.read(lastPlaylistIdProvider.notifier).state = playlistId;
++  await ref
++      .read(prefsProvider)
++      .setInt(PrefsService.kLastPlaylistId, playlistId);
++  if (!context.mounted) return;
++  showSnack(
++    context,
++    added.isEmpty
++        ? (tracks.length == 1
++              ? 'Already in "$playlistName"'
++              : 'All already in "$playlistName"')
++        : 'Added ${songCount(added.length)} to "$playlistName"',
++  );
+ }
+ 
+ /// "Play all" + "Shuffle" buttons above a track list.
+diff --git a/lib/features/player/presentation/equalizer_screen.dart b/lib/features/player/presentation/equalizer_screen.dart
+new file mode 100644
+index 0000000..7e91cbc
+--- /dev/null
++++ b/lib/features/player/presentation/equalizer_screen.dart
+@@ -0,0 +1,238 @@
++/// Equalizer: on/off, presets, per-band gains and a loudness boost, for
++/// everything or separately for music, radio and podcasts.
++library;
++
++import 'package:flutter/material.dart';
++import 'package:flutter_riverpod/flutter_riverpod.dart';
++
++import '../../../core/ui/common.dart';
++import '../../../data/audio/equalizer.dart';
++import '../../../main.dart' show equalizerProvider;
++
++class EqualizerScreen extends ConsumerStatefulWidget {
++  const EqualizerScreen({super.key});
++
++  static Route<void> route() =>
++      MaterialPageRoute<void>(builder: (_) => const EqualizerScreen());
++
++  @override
++  ConsumerState<EqualizerScreen> createState() => _EqualizerScreenState();
++}
++
++class _EqualizerScreenState extends ConsumerState<EqualizerScreen> {
++  late final EqualizerController _eq = ref.read(equalizerProvider);
++
++  /// Which setting is being edited when they are separate (starts on what
++  /// is playing).
++  late EqTarget _target = _eq.active;
++
++  late Future<EqBands?> _bands = _eq.bands();
++
++  EqSettings get _settings => _eq.settingsFor(_target);
++
++  /// [persist] false while a slider is dragged (saved on release).
++  Future<void> _set(EqSettings s, {bool persist = true}) =>
++      _eq.update(_target, s, persist: persist);
++
++  static String _hz(double hz) => hz >= 1000
++      ? '${(hz / 1000).toStringAsFixed(hz % 1000 == 0 ? 0 : 1)} kHz'
++      : '${hz.round()} Hz';
++
++  static String _db(double db) =>
++      '${db > 0 ? '+' : ''}${db.toStringAsFixed(1)} dB';
++
++  @override
++  Widget build(BuildContext context) {
++    return Scaffold(
++      appBar: AppBar(
++        title: const Text('Equalizer'),
++        actions: [
++          if (_eq.available)
++            TextButton(
++              onPressed: () => _set(
++                _settings.copyWith(
++                  preset: 'flat',
++                  gains: const [],
++                  loudness: 0,
++                ),
++              ),
++              child: const Text('Reset'),
++            ),
++        ],
++      ),
++      body: !_eq.available
++          ? const EmptyState(
++              icon: Icons.equalizer,
++              title: 'No equalizer here',
++              message: 'The equalizer works on Android phones.',
++            )
++          : ListenableBuilder(
++              listenable: _eq,
++              builder: (context, _) => _body(context),
++            ),
++    );
++  }
++
++  Widget _body(BuildContext context) {
++    final theme = Theme.of(context);
++    final s = _settings;
++    return ListView(
++      padding: const EdgeInsets.only(bottom: 24),
++      children: [
++        SwitchListTile(
++          title: const Text('Same for everything'),
++          subtitle: const Text(
++            'Turn off for separate settings for music, radio and podcasts',
++          ),
++          value: _eq.sameForAll,
++          onChanged: _eq.setSameForAll,
++        ),
++        if (!_eq.sameForAll)
++          Padding(
++            padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
++            child: SegmentedButton<EqTarget>(
++              segments: [
++                for (final t in EqTarget.values)
++                  ButtonSegment(
++                    value: t,
++                    label: Text(t.label),
++                    icon: t == _eq.active
++                        ? const Icon(Icons.graphic_eq, size: 18)
++                        : null,
++                  ),
++              ],
++              selected: {_target},
++              onSelectionChanged: (v) => setState(() => _target = v.first),
++            ),
++          ),
++        const Divider(),
++        SwitchListTile(
++          title: Text(
++            _eq.sameForAll ? 'Equalizer' : 'Equalizer for ${_target.label}',
++          ),
++          value: s.enabled,
++          onChanged: (on) => _set(s.copyWith(enabled: on)),
++        ),
++        Padding(
++          padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
++          child: Wrap(
++            spacing: 8,
++            runSpacing: 8,
++            children: [
++              for (final p in EqPreset.all)
++                ChoiceChip(
++                  label: Text(p.label),
++                  selected: s.preset == p.id,
++                  onSelected: (_) => _set(
++                    s.copyWith(enabled: true, preset: p.id, gains: const []),
++                  ),
++                ),
++              if (s.preset == EqSettings.custom)
++                const ChoiceChip(
++                  label: Text('Custom'),
++                  selected: true,
++                  onSelected: null,
++                ),
++            ],
++          ),
++        ),
++        FutureBuilder<EqBands?>(
++          future: _bands,
++          builder: (context, snap) {
++            if (snap.connectionState != ConnectionState.done) {
++              return const Padding(
++                padding: EdgeInsets.all(24),
++                child: centeredSpinner,
++              );
++            }
++            final bands = snap.data;
++            if (bands == null) {
++              return ListTile(
++                leading: const Icon(Icons.info_outline),
++                title: const Text(
++                  'Play something to adjust each band. Presets work now.',
++                ),
++                trailing: TextButton(
++                  onPressed: () => setState(() => _bands = _eq.bands()),
++                  child: const Text('Try again'),
++                ),
++              );
++            }
++            final gains = s.gainsFor(bands.centresHz);
++            return Column(
++              children: [
++                for (var i = 0; i < bands.centresHz.length; i++)
++                  Padding(
++                    padding: const EdgeInsets.symmetric(horizontal: 16),
++                    child: Row(
++                      children: [
++                        SizedBox(
++                          width: 64,
++                          child: Text(
++                            _hz(bands.centresHz[i]),
++                            style: theme.textTheme.labelLarge,
++                          ),
++                        ),
++                        Expanded(
++                          child: Slider(
++                            min: bands.minDb,
++                            max: bands.maxDb,
++                            value: gains[i]
++                                .clamp(bands.minDb, bands.maxDb)
++                                .toDouble(),
++                            semanticFormatterCallback: _db,
++                            onChanged: (v) => _set(
++                              s.copyWith(
++                                enabled: true,
++                                preset: EqSettings.custom,
++                                gains: [
++                                  for (var j = 0; j < gains.length; j++)
++                                    j == i ? v : gains[j],
++                                ],
++                              ),
++                              persist: false,
++                            ),
++                            onChangeEnd: (_) => _set(_settings),
++                          ),
++                        ),
++                        SizedBox(
++                          width: 64,
++                          child: Text(
++                            _db(gains[i]),
++                            textAlign: TextAlign.end,
++                            style: theme.textTheme.bodySmall,
++                          ),
++                        ),
++                      ],
++                    ),
++                  ),
++              ],
++            );
++          },
++        ),
++        const Divider(),
++        ListTile(
++          title: const Text('Loudness boost'),
++          subtitle: const Text(
++            'Makes quiet podcasts and radio easier to hear',
++          ),
++          trailing: Text(s.loudness == 0 ? 'Off' : _db(s.loudness)),
++        ),
++        Padding(
++          padding: const EdgeInsets.symmetric(horizontal: 16),
++          child: Slider(
++            max: 10,
++            divisions: 10,
++            value: s.loudness.clamp(0, 10).toDouble(),
++            label: s.loudness == 0 ? 'Off' : _db(s.loudness),
++            onChanged: (v) => _set(
++              s.copyWith(enabled: true, loudness: v),
++              persist: false,
++            ),
++            onChangeEnd: (_) => _set(_settings),
++          ),
++        ),
++      ],
++    );
++  }
++}
+diff --git a/lib/features/player/presentation/live_player_view.dart b/lib/features/player/presentation/live_player_view.dart
+index 7929ea5..b1ae844 100755
+--- a/lib/features/player/presentation/live_player_view.dart
++++ b/lib/features/player/presentation/live_player_view.dart
+@@ -24,6 +24,7 @@ import '../../radio/presentation/radiko_schedule_screen.dart';
+ import '../../recording/application/recorder.dart';
+ import '../../recording/presentation/recordings_screen.dart';
+ import '../application/player_providers.dart';
++import 'equalizer_screen.dart';
+ 
+ class LivePlayerView extends ConsumerWidget {
+   const LivePlayerView({
+@@ -914,6 +915,12 @@ class _Actions extends ConsumerWidget {
+           selected: sleepOn,
+           onPressed: onSleepTimer,
+         ),
++        _QuickAction(
++          icon: Icons.equalizer,
++          label: 'EQ',
++          onPressed: () =>
++              Navigator.of(context).push(EqualizerScreen.route()),
++        ),
+         Builder(
+           // Own context so the share sheet anchors on this button.
+           builder: (buttonContext) => _QuickAction(
+diff --git a/lib/features/player/presentation/now_playing_screen.dart b/lib/features/player/presentation/now_playing_screen.dart
+index b522935..4de7d7e 100755
+--- a/lib/features/player/presentation/now_playing_screen.dart
++++ b/lib/features/player/presentation/now_playing_screen.dart
+@@ -14,8 +14,12 @@ import '../../../core/share/share_content.dart';
+ import '../../../core/ui/common.dart';
+ import '../../../core/ui/share_feedback.dart';
+ import '../../../data/audio/audio_playback_handler.dart';
+-import '../../../main.dart' show audioHandlerProvider;
++import '../../../data/audio/playback_source.dart';
++import '../../../data/db/app_database.dart' show Track;
++import '../../../main.dart' show audioHandlerProvider, trackRepositoryProvider;
++import '../../music/presentation/track_widgets.dart' show showAddToPlaylist;
+ import '../application/player_providers.dart';
++import 'equalizer_screen.dart';
+ import 'live_player_view.dart';
+ 
+ class NowPlayingScreen extends ConsumerStatefulWidget {
+@@ -171,8 +175,28 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen> {
+     }
+   }
+ 
++  Future<void> _addCurrentToPlaylist(String key) async {
++    final track = await ref
++        .read(trackRepositoryProvider)
++        .byPath(key.substring('track:'.length));
++    if (!mounted) return;
++    if (track == null) {
++      showSnack(context, 'Only songs in your library can go in a playlist');
++      return;
++    }
++    await showAddToPlaylist(context, ref, [track]);
++  }
++
++  /// "End of episode" / "End of track" for the current item.
++  String get _endOfItemLabel =>
++      _handler.current?.kind == PlaybackKind.episode
++      ? 'End of episode'
++      : 'End of track';
++
+   Future<void> _pickSleepTimer() async {
+     const minutes = [5, 15, 30, 45, 60, 90, 120];
++    const endOfItem = -1;
++    final canEndOfItem = !(_handler.current?.isLive ?? true);
+     final picked = await showModalBottomSheet<int>(
+       context: context,
+       showDragHandle: true,
+@@ -180,12 +204,19 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen> {
+         child: ListView(
+           shrinkWrap: true,
+           children: [
+-            if (_handler.sleepTimerEndsAt != null)
++            if (_handler.sleepTimerEndsAt != null ||
++                _handler.sleepAtEndOfItem)
+               ListTile(
+                 leading: const Icon(Icons.timer_off),
+                 title: const Text('Turn off sleep timer'),
+                 onTap: () => Navigator.pop(ctx, 0),
+               ),
++            if (canEndOfItem)
++              ListTile(
++                leading: const Icon(Icons.last_page),
++                title: Text(_endOfItemLabel),
++                onTap: () => Navigator.pop(ctx, endOfItem),
++              ),
+             for (final m in minutes)
+               ListTile(
+                 leading: const Icon(Icons.bedtime_outlined),
+@@ -203,15 +234,20 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen> {
+     if (picked == null) return;
+     if (picked == 0) {
+       _handler.cancelSleepTimer();
++    } else if (picked == endOfItem) {
++      _handler.sleepAtEnd();
+     } else {
+       _handler.startSleepTimer(Duration(minutes: picked));
+     }
+     if (!mounted) return;
+     setState(() {});
+-    showSnack(
+-      context,
+-      picked == 0 ? 'Sleep timer off' : 'Pausing in $picked minutes',
+-    );
++    showSnack(context, switch (picked) {
++      0 => 'Sleep timer off',
++      endOfItem => _handler.current?.kind == PlaybackKind.episode
++          ? 'Pausing at the end of this episode'
++          : 'Pausing at the end of this track',
++      _ => 'Pausing in $picked minutes',
++    });
+   }
+ 
+   void _showQueue() {
+@@ -296,7 +332,8 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen> {
+         state?.processingState == ProcessingState.buffering;
+     final seekable = duration != null && duration.inMilliseconds > 0;
+     final repeat = _handler.repeatMode;
+-    final sleepOn = _handler.sleepTimerEndsAt != null;
++    final sleepOn =
++        _handler.sleepTimerEndsAt != null || _handler.sleepAtEndOfItem;
+ 
+     final total = duration ?? Duration.zero;
+     final maxMs = seekable ? total.inMilliseconds.toDouble() : 1.0;
+@@ -381,6 +418,24 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen> {
+                           ],
+                         ),
+                       ),
++                      if (item.extras?['kind'] == 'episode' ||
++                          total >= const Duration(minutes: 20))
++                        Row(
++                          mainAxisAlignment: MainAxisAlignment.center,
++                          children: [
++                            IconButton(
++                              tooltip: 'Back 10 seconds',
++                              icon: const Icon(Icons.replay_10),
++                              onPressed: _handler.rewind,
++                            ),
++                            const SizedBox(width: 32),
++                            IconButton(
++                              tooltip: 'Forward 30 seconds',
++                              icon: const Icon(Icons.forward_30),
++                              onPressed: _handler.fastForward,
++                            ),
++                          ],
++                        ),
+                     ],
+                     const SizedBox(height: 8),
+                     Row(
+@@ -467,11 +522,26 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen> {
+                             sleepOn ? Icons.bedtime : Icons.bedtime_outlined,
+                           ),
+                           label: Text(
+-                            sleepOn
++                            _handler.sleepAtEndOfItem
++                                ? _endOfItemLabel
++                                : sleepOn
+                                 ? 'Until ${TimeOfDay.fromDateTime(_handler.sleepTimerEndsAt!).format(context)}'
+                                 : 'Sleep timer',
+                           ),
+                         ),
++                        TextButton.icon(
++                          onPressed: () => Navigator.of(
++                            context,
++                          ).push(EqualizerScreen.route()),
++                          icon: const Icon(Icons.equalizer),
++                          label: const Text('EQ'),
++                        ),
++                        if (item.id.startsWith('track:'))
++                          TextButton.icon(
++                            onPressed: () => _addCurrentToPlaylist(item.id),
++                            icon: const Icon(Icons.playlist_add),
++                            label: const Text('Playlist'),
++                          ),
+                         Builder(
+                           builder: (buttonContext) => TextButton.icon(
+                             onPressed: () => _shareCurrent(buttonContext),
+@@ -521,6 +591,30 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen> {
+ class QueueSheet extends ConsumerWidget {
+   const QueueSheet({super.key});
+ 
++  static const _trackKey = 'track:';
++
++  /// Library songs of the queue, in queue order, into a new or existing
++  /// playlist. Files outside the library and stations are left out.
++  Future<void> _saveAsPlaylist(
++    BuildContext context,
++    WidgetRef ref,
++    List<MediaItem> items,
++  ) async {
++    final repo = ref.read(trackRepositoryProvider);
++    final tracks = <Track>[];
++    for (final it in items) {
++      if (!it.id.startsWith(_trackKey)) continue;
++      final t = await repo.byPath(it.id.substring(_trackKey.length));
++      if (t != null) tracks.add(t);
++    }
++    if (!context.mounted) return;
++    if (tracks.isEmpty) {
++      showSnack(context, 'Only songs in your library can go in a playlist');
++      return;
++    }
++    await showAddToPlaylist(context, ref, tracks);
++  }
++
+   @override
+   Widget build(BuildContext context, WidgetRef ref) {
+     final items =
+@@ -540,6 +634,11 @@ class QueueSheet extends ConsumerWidget {
+                 style: Theme.of(context).textTheme.titleMedium,
+               ),
+               const Spacer(),
++              if (items.any((it) => it.id.startsWith(_trackKey)))
++                TextButton(
++                  onPressed: () => _saveAsPlaylist(context, ref, items),
++                  child: const Text('Save as playlist'),
++                ),
+               if (items.isNotEmpty)
+                 TextButton(
+                   onPressed: () async {
+diff --git a/lib/features/podcasts/application/podcast_providers.dart b/lib/features/podcasts/application/podcast_providers.dart
+index d8a2c52..7fb7432 100755
+--- a/lib/features/podcasts/application/podcast_providers.dart
++++ b/lib/features/podcasts/application/podcast_providers.dart
+@@ -33,6 +33,22 @@ final episodesProvider = StreamProvider.family<List<Episode>, int>(
+   (ref, id) => ref.watch(podcastRepositoryProvider).watchEpisodes(id),
+ );
+ 
++/// "Following 12 new shows · 1 couldn't be loaded" after an OPML import.
++String opmlImportSummary(({int added, int failed}) result) {
++  final added = switch (result.added) {
++    0 => 'No new shows to follow',
++    1 => 'Following 1 new show',
++    final n => 'Following $n new shows',
++  };
++  return result.failed == 0
++      ? added
++      : "$added · ${result.failed} couldn't be loaded";
++}
++
++final newEpisodesProvider = StreamProvider<List<Episode>>(
++  (ref) => ref.watch(podcastRepositoryProvider).watchNewEpisodes(),
++);
++
+ final downloadedEpisodesProvider = StreamProvider<List<Episode>>(
+   (ref) => ref.watch(podcastRepositoryProvider).watchDownloaded(),
+ );
+diff --git a/lib/features/podcasts/data/opml.dart b/lib/features/podcasts/data/opml.dart
+new file mode 100644
+index 0000000..c08decc
+--- /dev/null
++++ b/lib/features/podcasts/data/opml.dart
+@@ -0,0 +1,63 @@
++/// OPML, the file podcast apps use to move a list of followed shows from
++/// one app to another.
++library;
++
++import 'package:xml/xml.dart';
++
++class OpmlFeed {
++  const OpmlFeed({required this.feedUrl, this.title});
++
++  final String feedUrl;
++  final String? title;
++}
++
++String buildOpml(List<OpmlFeed> feeds) {
++  final b = XmlBuilder()..processing('xml', 'version="1.0" encoding="UTF-8"');
++  b.element(
++    'opml',
++    attributes: {'version': '2.0'},
++    nest: () {
++      b.element(
++        'head',
++        nest: () => b.element('title', nest: 'ProjectAudio podcasts'),
++      );
++      b.element(
++        'body',
++        nest: () {
++          for (final f in feeds) {
++            final name = f.title ?? f.feedUrl;
++            b.element(
++              'outline',
++              attributes: {
++                'type': 'rss',
++                'text': name,
++                'title': name,
++                'xmlUrl': f.feedUrl,
++              },
++            );
++          }
++        },
++      );
++    },
++  );
++  return b.buildDocument().toXmlString(pretty: true);
++}
++
++/// Every feed in an OPML file, folders included, each address once.
++/// Throws [XmlException] when [source] is not XML.
++List<OpmlFeed> parseOpml(String source) {
++  final feeds = <OpmlFeed>[];
++  final seen = <String>{};
++  for (final o in XmlDocument.parse(source).findAllElements('outline')) {
++    final url = (o.getAttribute('xmlUrl') ?? o.getAttribute('xmlurl'))?.trim();
++    if (url == null || url.isEmpty || !seen.add(url)) continue;
++    final title = (o.getAttribute('title') ?? o.getAttribute('text'))?.trim();
++    feeds.add(
++      OpmlFeed(
++        feedUrl: url,
++        title: title == null || title.isEmpty ? null : title,
++      ),
++    );
++  }
++  return feeds;
++}
+diff --git a/lib/features/podcasts/data/podcast_service.dart b/lib/features/podcasts/data/podcast_service.dart
+index 2fd57c6..dbf9f93 100755
+--- a/lib/features/podcasts/data/podcast_service.dart
++++ b/lib/features/podcasts/data/podcast_service.dart
+@@ -6,10 +6,12 @@ import 'dart:async';
+ import 'dart:convert';
+ 
+ import 'package:http/http.dart' as http;
++import 'package:xml/xml.dart' show XmlException;
+ 
+ import '../../../core/constants.dart';
+ import '../../../data/repositories/podcast_repository.dart';
+ import 'feed_parser.dart';
++import 'opml.dart';
+ 
+ class PodcastSearchResult {
+   const PodcastSearchResult({
+@@ -172,5 +174,76 @@ class PodcastService {
+     return _repo.upsertEpisodes(podcastId, feed.episodes);
+   }
+ 
++  /// Re-fetches every followed show at once. A show that can't be fetched
++  /// is counted in `failed` and doesn't stop the others.
++  Future<({int added, int failed})> refreshAll() async {
++    final results = await Future.wait([
++      for (final show in await _repo.subscriptions())
++        refresh(show.id).then<int?>((n) => n, onError: (Object _) => null),
++    ]);
++    return (
++      added: results.whereType<int>().fold(0, (a, b) => a + b),
++      failed: results.where((n) => n == null).length,
++    );
++  }
++
++  /// The shows you follow as an OPML document.
++  Future<String> exportOpml() async => buildOpml([
++    for (final s in await _repo.subscriptions())
++      OpmlFeed(feedUrl: s.feedUrl, title: s.title),
++  ]);
++
++  /// Follows every feed in [opml], six fetches at a time. Shows you already
++  /// follow are skipped.
++  Future<({int added, int failed})> importOpml(String opml) async {
++    final List<OpmlFeed> feeds;
++    try {
++      feeds = parseOpml(opml);
++    } on XmlException {
++      throw const PodcastException("This isn't an OPML file");
++    }
++    final followed = {for (final s in await _repo.subscriptions()) s.feedUrl};
++    final urls = [
++      for (final f in feeds)
++        if (!followed.contains(f.feedUrl)) f.feedUrl,
++    ];
++    var added = 0;
++    var failed = 0;
++    for (var i = 0; i < urls.length; i += 6) {
++      final ok = await Future.wait([
++        for (final url in urls.skip(i).take(6))
++          openShow(
++            url,
++            subscribe: true,
++          ).then((_) => true, onError: (Object _) => false),
++      ]);
++      added += ok.where((x) => x).length;
++      failed += ok.where((x) => !x).length;
++    }
++    return (added: added, failed: failed);
++  }
++
++  /// [importOpml] for an OPML file at a link (an export link, a file in
++  /// cloud storage shared as a link).
++  Future<({int added, int failed})> importOpmlFromUrl(String url) async {
++    final uri = Uri.tryParse(url.trim());
++    if (uri == null || !(uri.isScheme('https') || uri.isScheme('http'))) {
++      throw const PodcastException('That is not a valid link');
++    }
++    final secure = uri.isScheme('http') ? uri.replace(scheme: 'https') : uri;
++    final http.Response res;
++    try {
++      res = await _http.get(secure).timeout(_feedTimeout);
++    } on TimeoutException {
++      throw const PodcastException('The file took too long to load');
++    } catch (_) {
++      throw const PodcastException('Could not reach that link');
++    }
++    if (res.statusCode != 200) {
++      throw PodcastException('The link returned HTTP ${res.statusCode}');
++    }
++    return importOpml(utf8.decode(res.bodyBytes, allowMalformed: true));
++  }
++
+   void close() => _http.close();
+ }
+diff --git a/lib/features/podcasts/presentation/podcasts_tab.dart b/lib/features/podcasts/presentation/podcasts_tab.dart
+index c2a1bf6..3047da3 100755
+--- a/lib/features/podcasts/presentation/podcasts_tab.dart
++++ b/lib/features/podcasts/presentation/podcasts_tab.dart
+@@ -1,11 +1,18 @@
+-/// Podcasts: your shows, downloaded episodes, discovery and add-by-RSS.
++/// Podcasts: your shows, new episodes, downloaded episodes, discovery and
++/// add-by-RSS.
+ library;
+ 
++import 'dart:io';
++
+ import 'package:flutter/material.dart';
+ import 'package:flutter_riverpod/flutter_riverpod.dart';
++import 'package:path/path.dart' as p;
+ 
++import '../../../core/share/share_content.dart';
+ import '../../../core/ui/common.dart';
++import '../../../core/ui/share_feedback.dart';
+ import '../../../data/db/app_database.dart';
++import '../../../main.dart' show storageServiceProvider;
+ import '../application/podcast_providers.dart';
+ import 'podcast_discover_screen.dart';
+ import 'show_screen.dart';
+@@ -27,10 +34,49 @@ class PodcastsTab extends ConsumerWidget {
+     );
+   }
+ 
++  /// Shares the followed shows as an .opml file for another app.
++  Future<void> _exportOpml(BuildContext context, WidgetRef ref) async {
++    if ((ref.read(subscriptionsProvider).valueOrNull ?? const []).isEmpty) {
++      showSnack(context, 'Follow a show first');
++      return;
++    }
++    final opml = await ref.read(podcastServiceProvider).exportOpml();
++    final dir = await ref.read(storageServiceProvider).cacheDir();
++    final file = File(p.join(dir.path, 'ProjectAudio podcasts.opml'));
++    await file.writeAsString(opml);
++    if (!context.mounted) return;
++    await shareWithFeedback(
++      context,
++      ShareContent(title: 'ProjectAudio podcasts', files: [file.path]),
++    );
++  }
++
++  /// Follows the shows in an OPML file at a link. An .opml file saved on
++  /// the phone is imported from Files instead.
++  Future<void> _importOpml(BuildContext context, WidgetRef ref) async {
++    final url = await textInputDialog(
++      context,
++      title: 'Import shows from OPML',
++      hint: 'Link to an .opml file',
++      confirmLabel: 'Import',
++      keyboardType: TextInputType.url,
++    );
++    if (url == null || !context.mounted) return;
++    showSnack(context, 'Importing podcasts…');
++    try {
++      final result = await ref
++          .read(podcastServiceProvider)
++          .importOpmlFromUrl(url);
++      if (context.mounted) showSnack(context, opmlImportSummary(result));
++    } catch (e) {
++      if (context.mounted) showSnack(context, '$e');
++    }
++  }
++
+   @override
+   Widget build(BuildContext context, WidgetRef ref) {
+     return DefaultTabController(
+-      length: 2,
++      length: 3,
+       child: Scaffold(
+         appBar: AppBar(
+           title: const Text('Podcasts'),
+@@ -49,15 +95,34 @@ class PodcastsTab extends ConsumerWidget {
+               icon: const Icon(Icons.rss_feed),
+               onPressed: () => _addByUrl(context),
+             ),
++            PopupMenuButton<String>(
++              onSelected: (v) => switch (v) {
++                'export' => _exportOpml(context, ref),
++                _ => _importOpml(context, ref),
++              },
++              itemBuilder: (_) => const [
++                PopupMenuItem(
++                  value: 'export',
++                  child: Text('Export shows (OPML)'),
++                ),
++                PopupMenuItem(
++                  value: 'import',
++                  child: Text('Import shows (OPML)'),
++                ),
++              ],
++            ),
+           ],
+           bottom: const TabBar(
+             tabs: [
+               Tab(text: 'My shows'),
++              Tab(text: 'New'),
+               Tab(text: 'Downloaded'),
+             ],
+           ),
+         ),
+-        body: const TabBarView(children: [_ShowsView(), _DownloadedView()]),
++        body: const TabBarView(
++          children: [_ShowsView(), _NewView(), _DownloadedView()],
++        ),
+       ),
+     );
+   }
+@@ -138,6 +203,58 @@ class _ShowsView extends ConsumerWidget {
+   }
+ }
+ 
++/// Unplayed episodes of every followed show, newest first. Pull down to
++/// check all shows for new episodes.
++class _NewView extends ConsumerWidget {
++  const _NewView();
++
++  Future<void> _refreshAll(BuildContext context, WidgetRef ref) async {
++    final result = await ref.read(podcastServiceProvider).refreshAll();
++    if (!context.mounted) return;
++    final added = switch (result.added) {
++      0 => 'No new episodes',
++      1 => '1 new episode',
++      final n => '$n new episodes',
++    };
++    final failed = switch (result.failed) {
++      0 => null,
++      1 => "1 show couldn't be checked",
++      final n => "$n shows couldn't be checked",
++    };
++    showSnack(context, failed == null ? added : '$added · $failed');
++  }
++
++  @override
++  Widget build(BuildContext context, WidgetRef ref) {
++    final episodes = ref.watch(newEpisodesProvider);
++    return episodes.when(
++      loading: () => centeredSpinner,
++      error: (e, _) => ErrorState(message: '$e'),
++      data: (eps) {
++        if (eps.isEmpty) {
++          return EmptyState(
++            icon: Icons.new_releases_outlined,
++            title: 'Nothing new',
++            message:
++                'Unplayed episodes of the shows you follow appear here, '
++                'newest first.',
++            actionLabel: 'Check for new episodes',
++            onAction: () => _refreshAll(context, ref),
++          );
++        }
++        return RefreshIndicator(
++          onRefresh: () => _refreshAll(context, ref),
++          child: ListView.builder(
++            physics: const AlwaysScrollableScrollPhysics(),
++            itemCount: eps.length,
++            itemBuilder: (context, i) => _ShowEpisodeTile(episode: eps[i]),
++          ),
++        );
++      },
++    );
++  }
++}
++
+ class _DownloadedView extends ConsumerWidget {
+   const _DownloadedView();
+ 
+@@ -157,15 +274,15 @@ class _DownloadedView extends ConsumerWidget {
+         }
+         return ListView.builder(
+           itemCount: eps.length,
+-          itemBuilder: (context, i) => _DownloadedTile(episode: eps[i]),
++          itemBuilder: (context, i) => _ShowEpisodeTile(episode: eps[i]),
+         );
+       },
+     );
+   }
+ }
+ 
+-class _DownloadedTile extends ConsumerWidget {
+-  const _DownloadedTile({required this.episode});
++class _ShowEpisodeTile extends ConsumerWidget {
++  const _ShowEpisodeTile({required this.episode});
+   final Episode episode;
+ 
+   @override
+diff --git a/lib/features/podcasts/presentation/show_screen.dart b/lib/features/podcasts/presentation/show_screen.dart
+index bd5212a..ac69348 100755
+--- a/lib/features/podcasts/presentation/show_screen.dart
++++ b/lib/features/podcasts/presentation/show_screen.dart
+@@ -289,6 +289,16 @@ class _ShowBodyState extends ConsumerState<_ShowBody> {
+   }
+ }
+ 
++/// "12 min left" for an episode that was started and not finished,
++/// "Started" when the feed gives no length.
++String? episodeTimeLeft(Episode e) {
++  if (e.completed || e.positionMs <= 0) return null;
++  final total = e.durationMs;
++  if (total == null || total <= 0) return 'Started';
++  final minutes = ((total - e.positionMs) / 60000).ceil();
++  return minutes <= 0 ? null : '$minutes min left';
++}
++
+ /// One episode: tap to play (downloaded copy preferred), download control
+ /// on the right, more actions in the menu.
+ class EpisodeTile extends ConsumerWidget {
+@@ -313,11 +323,13 @@ class EpisodeTile extends ConsumerWidget {
+     final theme = Theme.of(context);
+     final downloads = ref.read(episodeDownloadsProvider.notifier);
+ 
++    final timeLeft = episodeTimeLeft(e);
+     final meta = [
+       if (e.publishMs != null)
+         formatDate(DateTime.fromMillisecondsSinceEpoch(e.publishMs!)),
+       if (formatMs(e.durationMs) != null) formatMs(e.durationMs)!,
+       if (e.completed) 'Played',
++      if (timeLeft != null) timeLeft,
+       if (status == DownloadStatus.failed && progress == null)
+         'Download failed${e.errorText == null ? '' : ': ${e.errorText}'}',
+       if (status == DownloadStatus.paused && progress == null) 'Paused',
+@@ -478,7 +490,7 @@ class EpisodeTile extends ConsumerWidget {
+           ),
+         );
+       case 'played':
+-        await repo.setPosition(e.id, e.positionMs, completed: !e.completed);
++        await repo.setPlayed(e.id, !e.completed);
+       case 'cancel':
+         await downloads.cancel(e, show: show);
+       case 'delete':
+diff --git a/lib/features/radio/application/radio_providers.dart b/lib/features/radio/application/radio_providers.dart
+index ed1867a..2b2faee 100755
+--- a/lib/features/radio/application/radio_providers.dart
++++ b/lib/features/radio/application/radio_providers.dart
+@@ -175,6 +175,10 @@ final customStationsProvider = StreamProvider<List<Station>>(
+   (ref) => ref.watch(stationRepositoryProvider).watchAll(source: sourceCustom),
+ );
+ 
++final recentStationsProvider = StreamProvider<List<Station>>(
++  (ref) => ref.watch(stationRepositoryProvider).watchRecentlyPlayed(),
++);
++
+ class StreamUrlException implements Exception {
+   const StreamUrlException(this.message);
+   final String message;
+diff --git a/lib/features/radio/presentation/radio_tab.dart b/lib/features/radio/presentation/radio_tab.dart
+index a8f2d60..73cdd82 100755
+--- a/lib/features/radio/presentation/radio_tab.dart
++++ b/lib/features/radio/presentation/radio_tab.dart
+@@ -96,13 +96,18 @@ class _FavoritesView extends ConsumerWidget {
+   Widget build(BuildContext context, WidgetRef ref) {
+     final favs = ref.watch(favoriteStationsProvider).valueOrNull;
+     final mine = ref.watch(customStationsProvider).valueOrNull;
++    final recent = ref.watch(recentStationsProvider).valueOrNull ?? const [];
+     final radiko = ref.watch(radikoApiProvider);
+     if (favs == null || mine == null) return centeredSpinner;
+     final otherFavs = favs.where((s) => s.source != sourceCustom).toList();
+     // Next / Previous in the player follow this on-screen order.
+     final ordered = [...mine, ...otherFavs];
+ 
+-    Widget tile(Station s, {required bool custom}) {
++    Widget tile(
++      Station s, {
++      required bool custom,
++      List<Station>? playList,
++    }) {
+       final isRadiko = s.source == sourceRadiko;
+       final playing = _isCurrentStation(
+         ref,
+@@ -143,7 +148,9 @@ class _FavoritesView extends ConsumerWidget {
+         ),
+         onTap: () => _run(
+           context,
+-          () => ref.read(radioActionsProvider).playSavedList(ordered, s),
++          () => ref
++              .read(radioActionsProvider)
++              .playSavedList(playList ?? ordered, s),
+         ),
+         onLongPress: () => _showStationInfo(context, s),
+         trailing: custom
+@@ -169,16 +176,24 @@ class _FavoritesView extends ConsumerWidget {
+                   ),
+                 ],
+               )
+-            : IconButton(
++            : s.favorite
++            ? IconButton(
+                 tooltip: 'Remove from favorites',
+                 icon: const Icon(Icons.star),
+                 color: Colors.amber,
+                 onPressed: () => ref.read(radioActionsProvider).unfavorite(s),
++              )
++            : IconButton(
++                tooltip: 'Favorite',
++                icon: const Icon(Icons.star_outline),
++                onPressed: () => ref
++                    .read(stationRepositoryProvider)
++                    .setFavorite(s.id, true),
+               ),
+       );
+     }
+ 
+-    if (ordered.isEmpty) {
++    if (ordered.isEmpty && recent.isEmpty) {
+       return EmptyState(
+         icon: Icons.star_outline,
+         title: 'Your radio',
+@@ -215,6 +230,13 @@ class _FavoritesView extends ConsumerWidget {
+             ),
+             for (final s in otherFavs) tile(s, custom: false),
+           ],
++          if (recent.isNotEmpty) ...[
++            Padding(
++              padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
++              child: Text('Recently played', style: header),
++            ),
++            for (final s in recent) tile(s, custom: false, playList: recent),
++          ],
+         ],
+       ),
+     );
+diff --git a/lib/features/settings/settings_tab.dart b/lib/features/settings/settings_tab.dart
+index 9fbe532..760d2ff 100755
+--- a/lib/features/settings/settings_tab.dart
++++ b/lib/features/settings/settings_tab.dart
+@@ -23,6 +23,7 @@ import '../../core/services/permissions.dart';
+ import '../../core/ui/common.dart';
+ import '../../core/ui/folder_browser.dart';
+ import '../music/presentation/music_detail_screens.dart';
++import '../player/presentation/equalizer_screen.dart';
+ import '../setup/storage_settings.dart';
+ import '../downloads/application/download_queue.dart';
+ import '../downloads/domain/media_downloader.dart';
+@@ -444,6 +445,16 @@ class _SettingsTabState extends ConsumerState<SettingsTab> {
+               ),
+             ),
+           ),
++          header('Sound'),
++          ListTile(
++            leading: const Icon(Icons.equalizer),
++            title: const Text('Equalizer'),
++            subtitle: const Text(
++              'Presets, bands and loudness boost for music, radio and '
++              'podcasts',
++            ),
++            onTap: () => Navigator.of(context).push(EqualizerScreen.route()),
++          ),
+           header('Appearance'),
+           Padding(
+             padding: const EdgeInsets.symmetric(horizontal: 16),
+diff --git a/lib/main.dart b/lib/main.dart
+index 69b471f..9c21e55 100755
+--- a/lib/main.dart
++++ b/lib/main.dart
+@@ -3,6 +3,7 @@
+ library;
+ 
+ import 'dart:async';
++import 'dart:io';
+ 
+ import 'package:audio_service/audio_service.dart';
+ import 'package:audio_session/audio_session.dart';
+@@ -16,6 +17,7 @@ import 'core/services/secure_settings.dart';
+ import 'core/services/storage_service.dart';
+ import 'data/audio/audio_playback_handler.dart';
+ import 'data/audio/audio_session_controller.dart';
++import 'data/audio/equalizer.dart';
+ import 'data/db/app_database.dart';
+ import 'data/remote/radiko_api.dart';
+ import 'data/repositories/podcast_repository.dart';
+@@ -92,6 +94,12 @@ final radikoApiProvider = Provider<RadikoApi>((ref) {
+   return api;
+ });
+ 
++/// Equalizer for all playback. Without the player's audio effects (iOS,
++/// tests) it keeps settings but applies nothing; main() supplies them.
++final equalizerProvider = Provider<EqualizerController>(
++  (ref) => EqualizerController(prefs: ref.watch(prefsProvider)),
++);
++
+ final prefsProvider = Provider<PrefsService>((ref) {
+   // Resolved in main() (or initPrefs() in tests) before runApp.
+   return _prefsInstance!;
+@@ -166,7 +174,14 @@ Future<void> main() async {
+   await session.configure(const AudioSessionConfiguration.music());
+ 
+   final db = AppDatabase();
+-  final player = AudioPlayer();
++  // Equalizer + loudness boost on everything the player plays (Android).
++  final equalizer = Platform.isAndroid ? AndroidEqualizer() : null;
++  final loudness = Platform.isAndroid ? AndroidLoudnessEnhancer() : null;
++  final player = AudioPlayer(
++    audioPipeline: equalizer == null || loudness == null
++        ? null
++        : AudioPipeline(androidAudioEffects: [loudness, equalizer]),
++  );
+ 
+   // Registers the handler with the OS media session: lock screen,
+   // notification, Bluetooth/headset buttons and the Android foreground
+@@ -182,12 +197,18 @@ Future<void> main() async {
+     ),
+   );
+   await handler.init();
++  final eq = EqualizerController(
++    prefs: prefs,
++    equalizer: equalizer,
++    loudness: loudness,
++  )..follow(handler.mediaItem);
+ 
+   final container = ProviderContainer(
+     overrides: [
+       databaseProvider.overrideWithValue(db),
+       audioHandlerProvider.overrideWithValue(handler),
+       secureSettingsProvider.overrideWithValue(secrets),
++      equalizerProvider.overrideWithValue(eq),
+     ],
+   );
+   // Restore the persisted queue paused (no audio on cold start).
+diff --git a/test/data/audio/equalizer_test.dart b/test/data/audio/equalizer_test.dart
+new file mode 100644
+index 0000000..0b8ef19
+--- /dev/null
++++ b/test/data/audio/equalizer_test.dart
+@@ -0,0 +1,70 @@
++import 'package:flutter_test/flutter_test.dart';
++import 'package:projectaudio/data/audio/equalizer.dart';
++
++void main() {
++  group('EqPreset', () {
++    const bass = EqPreset('b', 'B', [(100.0, 6.0), (1000.0, 0.0)]);
++
++    test('holds the end values outside its points', () {
++      expect(bass.gainAt(30), 6);
++      expect(bass.gainAt(20000), 0);
++    });
++
++    test('interpolates on a log scale', () {
++      // 316 Hz is halfway between 100 and 1000 on a log scale.
++      expect(bass.gainAt(316.2278), closeTo(3, 0.001));
++    });
++
++    test('every preset id is unique and findable', () {
++      final ids = EqPreset.all.map((p) => p.id).toList();
++      expect(ids.toSet().length, ids.length);
++      for (final id in ids) {
++        expect(EqPreset.byId(id)?.id, id);
++      }
++    });
++  });
++
++  group('EqSettings', () {
++    const bands = [60.0, 230.0, 910.0, 3600.0, 14000.0];
++
++    test('flat is zero on every band', () {
++      expect(const EqSettings().gainsFor(bands), everyElement(0));
++    });
++
++    test('custom gains map to bands, missing ones are 0', () {
++      const s = EqSettings(preset: EqSettings.custom, gains: [3, -2]);
++      expect(s.gainsFor(bands), [3, -2, 0, 0, 0]);
++    });
++
++    test('an unknown preset falls back to flat', () {
++      expect(const EqSettings(preset: 'gone').gainsFor(bands), everyElement(0));
++    });
++
++    test('json round trip', () {
++      const s = EqSettings(
++        enabled: true,
++        preset: EqSettings.custom,
++        gains: [1.5, -3],
++        loudness: 4,
++      );
++      final back = EqSettings.fromJson(s.toJson());
++      expect(back.enabled, isTrue);
++      expect(back.preset, EqSettings.custom);
++      expect(back.gains, [1.5, -3]);
++      expect(back.loudness, 4);
++    });
++
++    test('garbage reads as the default', () {
++      final s = EqSettings.fromJson('nope');
++      expect(s.enabled, isFalse);
++      expect(s.preset, 'flat');
++    });
++  });
++
++  test('targets follow the playing kind', () {
++    expect(EqTarget.fromKind('track'), EqTarget.music);
++    expect(EqTarget.fromKind('station'), EqTarget.radio);
++    expect(EqTarget.fromKind('episode'), EqTarget.podcasts);
++    expect(EqTarget.fromKind(null), EqTarget.music);
++  });
++}
+diff --git a/test/data/scanner/music_scanner_test.dart b/test/data/scanner/music_scanner_test.dart
+index 906b83e..6977cc9 100755
+--- a/test/data/scanner/music_scanner_test.dart
++++ b/test/data/scanner/music_scanner_test.dart
+@@ -511,4 +511,23 @@ void main() {
+       expect(coversDir.listSync().length, 1);
+     });
+   });
++
++  group('YouTube covers', () {
++    test('found by the video id in the file name', () async {
++      final dir = await Directory.systemTemp.createTemp('pa_ytcovers');
++      addTearDown(() => dir.delete(recursive: true));
++      File(p.join(dir.path, 'dQw4w9WgXcQ.jpg')).writeAsBytesSync([1]);
++
++      expect(
++        youtubeCoverFor('/m/Song [dQw4w9WgXcQ].opus', dir.path),
++        p.join(dir.path, 'dQw4w9WgXcQ.jpg'),
++      );
++      expect(
++        youtubeCoverFor('/m/Song [dQw4w9WgXcQ] (1).webm', dir.path),
++        p.join(dir.path, 'dQw4w9WgXcQ.jpg'),
++      );
++      expect(youtubeCoverFor('/m/Song [aaaaaaaaaaa].opus', dir.path), isNull);
++      expect(youtubeCoverFor('/m/Plain song.mp3', dir.path), isNull);
++    });
++  });
+ }
+diff --git a/test/features/downloads/ytdlp_args_test.dart b/test/features/downloads/ytdlp_args_test.dart
+index c2aea06..7620281 100755
+--- a/test/features/downloads/ytdlp_args_test.dart
++++ b/test/features/downloads/ytdlp_args_test.dart
+@@ -112,6 +112,21 @@ void main() {
+       expect(valueOf(a, '--audio-format'), 'm4a');
+     });
+ 
++    test('cover kept as <id>.jpg for every format', () {
++      for (final f in AudioFormatChoice.values) {
++        final a = YtDlpArgs.youtube(
++          outputDir: '/data/YouTube',
++          printFile: '/tmp/p',
++          format: f,
++          coversDir: '/cache/covers',
++        );
++        expect(a, contains('--write-thumbnail'));
++        expect(a, contains('thumbnail:/cache/covers/%(id)s.%(ext)s'));
++        expect(valueOf(a, '--convert-thumbnails'), 'jpg');
++        expect(valueOf(a, '-o'), startsWith('/data/YouTube/'));
++      }
++    });
++
+     test('opus skips thumbnail embedding (needs mutagen)', () {
+       final a = yt(AudioFormatChoice.opus);
+       expect(valueOf(a, '--audio-format'), 'opus');
+diff --git a/test/features/podcasts/episode_time_left_test.dart b/test/features/podcasts/episode_time_left_test.dart
+new file mode 100644
+index 0000000..063cfde
+--- /dev/null
++++ b/test/features/podcasts/episode_time_left_test.dart
+@@ -0,0 +1,49 @@
++import 'package:flutter_test/flutter_test.dart';
++import 'package:projectaudio/data/db/app_database.dart';
++import 'package:projectaudio/features/podcasts/presentation/show_screen.dart';
++
++Episode _episode({
++  int positionMs = 0,
++  int? durationMs,
++  bool completed = false,
++}) => Episode(
++  id: 1,
++  podcastId: 1,
++  guid: 'g',
++  title: 'Episode',
++  enclosureUrl: 'https://example.com/e.mp3',
++  durationMs: durationMs,
++  positionMs: positionMs,
++  completed: completed,
++  downloadStatus: 'queued',
++  downloadedBytes: 0,
++  addedMs: 0,
++);
++
++void main() {
++  test('nothing for an episode not started', () {
++    expect(episodeTimeLeft(_episode(durationMs: 3600000)), isNull);
++  });
++
++  test('minutes left, rounded up', () {
++    expect(
++      episodeTimeLeft(
++        _episode(positionMs: 3600000 - 61000, durationMs: 3600000),
++      ),
++      '2 min left',
++    );
++  });
++
++  test('nothing once played', () {
++    expect(
++      episodeTimeLeft(
++        _episode(positionMs: 60000, durationMs: 3600000, completed: true),
++      ),
++      isNull,
++    );
++  });
++
++  test('"Started" when the feed has no length', () {
++    expect(episodeTimeLeft(_episode(positionMs: 60000)), 'Started');
++  });
++}
+diff --git a/test/features/podcasts/opml_import_test.dart b/test/features/podcasts/opml_import_test.dart
+new file mode 100644
+index 0000000..b7219aa
+--- /dev/null
++++ b/test/features/podcasts/opml_import_test.dart
+@@ -0,0 +1,77 @@
++import 'package:drift/native.dart';
++import 'package:flutter_test/flutter_test.dart';
++import 'package:http/http.dart' as http;
++import 'package:http/testing.dart';
++import 'package:projectaudio/data/db/app_database.dart';
++import 'package:projectaudio/data/repositories/podcast_repository.dart';
++import 'package:projectaudio/features/podcasts/data/podcast_service.dart';
++
++String _feed(String title) =>
++    '''<?xml version="1.0"?>
++<rss version="2.0"><channel><title>$title</title>
++<item><title>Ep</title><guid>1</guid>
++<enclosure url="https://cdn.example/1.mp3" type="audio/mpeg"/></item>
++</channel></rss>''';
++
++const _opml = '''<?xml version="1.0"?>
++<opml version="2.0"><body>
++  <outline type="rss" text="A" xmlUrl="https://a.example/feed"/>
++  <outline type="rss" text="B" xmlUrl="https://b.example/feed"/>
++  <outline type="rss" text="Gone" xmlUrl="https://gone.example/feed"/>
++</body></opml>''';
++
++void main() {
++  late AppDatabase db;
++  late PodcastRepository repo;
++  late List<Uri> fetched;
++  late PodcastService service;
++
++  setUp(() {
++    db = AppDatabase.forTesting(NativeDatabase.memory());
++    repo = PodcastRepository(db);
++    fetched = [];
++    service = PodcastService(
++      repo,
++      client: MockClient((req) async {
++        fetched.add(req.url);
++        return switch (req.url.host) {
++          'a.example' => http.Response(_feed('Show A'), 200),
++          'b.example' => http.Response(_feed('Show B'), 200),
++          _ => http.Response('not found', 404),
++        };
++      }),
++    );
++  });
++
++  tearDown(() => db.close());
++
++  test('follows new shows, skips followed ones, counts failures', () async {
++    await repo.upsertPodcast(feedUrl: 'https://a.example/feed', title: 'A');
++
++    final result = await service.importOpml(_opml);
++
++    expect(result.added, 1);
++    expect(result.failed, 1);
++    expect(fetched.map((u) => u.host), isNot(contains('a.example')));
++    final titles = (await repo.subscriptions()).map((s) => s.title);
++    expect(titles, containsAll(['A', 'Show B']));
++  });
++
++  test('export lists followed shows only', () async {
++    await repo.upsertPodcast(feedUrl: 'https://a.example/feed', title: 'A');
++    await repo.upsertPodcast(
++      feedUrl: 'https://preview.example/feed',
++      subscribe: false,
++    );
++    final opml = await service.exportOpml();
++    expect(opml, contains('https://a.example/feed'));
++    expect(opml, isNot(contains('preview.example')));
++  });
++
++  test('a file that is not OPML is refused', () async {
++    await expectLater(
++      service.importOpml('<html'),
++      throwsA(isA<PodcastException>()),
++    );
++  });
++}
+diff --git a/test/features/podcasts/opml_test.dart b/test/features/podcasts/opml_test.dart
+new file mode 100644
+index 0000000..7a3199a
+--- /dev/null
++++ b/test/features/podcasts/opml_test.dart
+@@ -0,0 +1,44 @@
++import 'package:flutter_test/flutter_test.dart';
++import 'package:projectaudio/features/podcasts/data/opml.dart';
++import 'package:xml/xml.dart';
++
++void main() {
++  test('reads feeds from folders, once each', () {
++    const source = '''<?xml version="1.0"?>
++<opml version="1.0">
++  <head><title>Export</title></head>
++  <body>
++    <outline text="News">
++      <outline type="rss" text="Daily" xmlUrl="https://a.example/feed" />
++      <outline type="rss" title="Weekly" text="W" xmlUrl=" https://b.example/rss " />
++    </outline>
++    <outline type="rss" text="Daily again" xmlUrl="https://a.example/feed" />
++    <outline text="No feed here" />
++  </body>
++</opml>''';
++    final feeds = parseOpml(source);
++    expect(feeds.map((f) => f.feedUrl), [
++      'https://a.example/feed',
++      'https://b.example/rss',
++    ]);
++    expect(feeds.map((f) => f.title), ['Daily', 'Weekly']);
++  });
++
++  test('what it writes, it reads back', () {
++    final xml = buildOpml(const [
++      OpmlFeed(feedUrl: 'https://a.example/feed', title: 'Tom & Jerry'),
++      OpmlFeed(feedUrl: 'https://b.example/rss'),
++    ]);
++    final back = parseOpml(xml);
++    expect(back.map((f) => f.feedUrl), [
++      'https://a.example/feed',
++      'https://b.example/rss',
++    ]);
++    expect(back.first.title, 'Tom & Jerry');
++    expect(back.last.title, 'https://b.example/rss');
++  });
++
++  test('not XML throws', () {
++    expect(() => parseOpml('not xml at all <'), throwsA(isA<XmlException>()));
++  });
++}
+diff --git a/test/repositories_test.dart b/test/repositories_test.dart
+index 440f3e8..a704164 100755
+--- a/test/repositories_test.dart
++++ b/test/repositories_test.dart
+@@ -3,6 +3,7 @@ library;
+ 
+ import 'dart:io';
+ 
++import 'package:drift/drift.dart' show Value;
+ import 'package:drift/native.dart';
+ import 'package:flutter_test/flutter_test.dart';
+ import 'package:projectaudio/data/db/app_database.dart';
+@@ -120,6 +121,20 @@ void main() {
+       await tracks.deletePlaylist(plId);
+       expect(await tracks.playlists(), isEmpty);
+     });
++
++    test('playlist membership by playlist', () async {
++      await tracks.upsertTracks(['/music/1.mp3', '/music/2.mp3']);
++      final all = await tracks.getAll();
++      final a = await tracks.createPlaylist('A');
++      final b = await tracks.createPlaylist('B');
++      await tracks.addToPlaylist(a, all[0].id);
++      await tracks.addToPlaylist(a, all[1].id);
++      await tracks.addToPlaylist(b, all[1].id);
++
++      final m = await tracks.playlistMembership();
++      expect(m[a], {all[0].id, all[1].id});
++      expect(m[b], {all[1].id});
++    });
+   });
+ 
+   group('StationRepository', () {
+@@ -146,6 +161,38 @@ void main() {
+       expect(all.single.bitrate, 192);
+     });
+ 
++    test('recently played leaves out favorites and own stations', () async {
++      Future<int> played(
++        String uuid,
++        int ms, {
++        String source = 'radiko',
++      }) async {
++        final id = await stations.upsertStation(
++          source: source,
++          stationUuid: uuid,
++          name: uuid,
++        );
++        await (db.update(db.stations)..where((s) => s.id.equals(id))).write(
++          StationsCompanion(lastPlayedMs: Value(ms)),
++        );
++        return id;
++      }
++
++      await played('older', 1000);
++      await played('newer', 2000);
++      final fav = await played('fav', 3000);
++      await stations.setFavorite(fav, true);
++      await played('mine', 4000, source: 'custom');
++      await stations.upsertStation(
++        source: 'radiko',
++        stationUuid: 'never',
++        name: 'never',
++      );
++
++      final recent = await stations.watchRecentlyPlayed().first;
++      expect(recent.map((s) => s.name), ['newer', 'older']);
++    });
++
+     test('favorites toggle + watch', () async {
+       final id = await stations.upsertStation(
+         source: 'radiko',
+@@ -227,6 +274,69 @@ void main() {
+       expect(e!.completed, isTrue);
+     });
+ 
++    test('new episodes: unplayed, followed shows only, newest first',
++        () async {
++      final followed = await podcasts.upsertPodcast(feedUrl: 'https://a');
++      final preview = await podcasts.upsertPodcast(
++        feedUrl: 'https://b',
++        subscribe: false,
++      );
++      await podcasts.upsertEpisodes(followed, [
++        const EpisodeData(
++          guid: 'old',
++          title: 'Old',
++          enclosureUrl: 'u',
++          publishMs: 1000,
++        ),
++        const EpisodeData(
++          guid: 'new',
++          title: 'New',
++          enclosureUrl: 'u',
++          publishMs: 2000,
++        ),
++        const EpisodeData(
++          guid: 'played',
++          title: 'Played',
++          enclosureUrl: 'u',
++          publishMs: 3000,
++        ),
++      ]);
++      await podcasts.upsertEpisodes(preview, [
++        const EpisodeData(guid: 'p', title: 'Preview', enclosureUrl: 'u'),
++      ]);
++      final played = (await podcasts.episodes(
++        followed,
++      )).firstWhere((e) => e.guid == 'played');
++      await podcasts.setPosition(played.id, 0, completed: true);
++
++      final list = await podcasts.watchNewEpisodes().first;
++      expect(list.map((e) => e.title), ['New', 'Old']);
++    });
++
++    test('marking played or unplayed starts the episode over', () async {
++      final pid = await podcasts.upsertPodcast(feedUrl: 'https://f3');
++      await podcasts.upsertEpisodes(pid, [
++        const EpisodeData(guid: 'g', title: 'E', enclosureUrl: 'u'),
++      ]);
++      final ep = (await podcasts.episodes(pid)).single;
++      await podcasts.setPosition(ep.id, 90000);
++      await db
++          .into(db.playbackPositions)
++          .insert(
++            PlaybackPositionsCompanion.insert(
++              key: 'episode:${ep.id}',
++              positionMs: const Value(90000),
++            ),
++          );
++
++      await podcasts.setPlayed(ep.id, true);
++
++      final e = await podcasts.episodeById(ep.id);
++      expect(e!.completed, isTrue);
++      expect(e.positionMs, 0);
++      expect(await db.select(db.playbackPositions).get(), isEmpty);
++    });
++
+     test('delete podcast cascades episodes', () async {
+       final pid = await podcasts.upsertPodcast(feedUrl: 'https://f2');
+       await podcasts.upsertEpisodes(pid, [

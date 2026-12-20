@@ -1,0 +1,38 @@
+# Each app folder has its own .gitignore for its build files
+# (ProjectAudio/.gitignore, ProjectAudio/android/.gitignore, ProjectAudio-desktop/.gitignore).
+# This file covers the rest of the workspace.
+
+# Claude Code worktrees, settings and scratch output
+.claude/
+Claude outputs/
+afk-*/
+round-*/
+
+# Third-party source copies (not our code)
+scdl-master/
+yt-dlp-master/
+
+# Old stripped copy of the mobile app, replaced by ProjectAudio/
+ProjectAudio-GitHub/
+
+# Built apps go in a GitHub Release, not the repo
+*.apk
+*.aab
+*.ipa
+ProjectAudio-desktop/bin/
+ProjectAudio-desktop/public-release/
+ProjectAudioGUIDE.pdf
+
+# Secrets
+.env
+secrets.json
+*.env
+key.properties
+*.jks
+*.keystore
+
+# OS and editor junk
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/

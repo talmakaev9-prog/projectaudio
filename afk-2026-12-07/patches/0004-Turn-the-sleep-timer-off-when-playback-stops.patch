@@ -1,0 +1,36 @@
+From 9969740f844c67e3da4732526eedf614d6e4e1a3 Mon Sep 17 00:00:00 2001
+From: afk <afk@local>
+Date: Mon, 7 Dec 2026 22:31:02 +0000
+Subject: [PATCH 04/12] Turn the sleep timer off when playback stops
+
+Stopping cancelled the timer but left its end time set, so Now Playing kept
+showing "Until 23:30" for a timer that would never fire.
+---
+ lib/data/audio/audio_playback_handler.dart | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/lib/data/audio/audio_playback_handler.dart b/lib/data/audio/audio_playback_handler.dart
+index 0964c17..fe85662 100755
+--- a/lib/data/audio/audio_playback_handler.dart
++++ b/lib/data/audio/audio_playback_handler.dart
+@@ -693,7 +693,7 @@ class AudioPlaybackHandler extends BaseAudioHandler
+     _stoppedByUser = true;
+     _loadToken++; // a load still in flight must not start playing
+     await _player.stop();
+-    _sleepTimer?.cancel();
++    cancelSleepTimer();
+   }
+ 
+   Future<void> stopPlayback() async {
+@@ -702,7 +702,7 @@ class AudioPlaybackHandler extends BaseAudioHandler
+     await _player.stop();
+     _queueIndex = -1;
+     mediaItem.add(null);
+-    _sleepTimer?.cancel();
++    cancelSleepTimer();
+   }
+ 
+   @override
+-- 
+2.34.1
+

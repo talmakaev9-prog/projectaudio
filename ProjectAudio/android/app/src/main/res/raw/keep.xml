@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Release builds delete resources nothing seems to reference. The
+     notification icon is only named from Dart (AudioServiceConfig
+     androidNotificationIcon), so without this it is removed and Android
+     drops the playback notification and lock-screen controls. -->
+<resources xmlns:tools="http://schemas.android.com/tools"
+    tools:keep="@drawable/ic_notification" />

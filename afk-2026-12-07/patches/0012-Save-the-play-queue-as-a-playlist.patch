@@ -1,0 +1,73 @@
+From 7fa4ff03e2c0c74d8f0757405fb7d0443419aa65 Mon Sep 17 00:00:00 2001
+From: afk <afk@local>
+Date: Mon, 7 Dec 2026 22:37:53 +0000
+Subject: [PATCH 12/12] Save the play queue as a playlist
+
+A queue built up with Play next and Add to queue was lost on Clear or the
+next album. The queue sheet now has Save as playlist, which puts its
+library songs, in queue order, into a new or existing playlist.
+---
+ .../presentation/now_playing_screen.dart      | 33 ++++++++++++++++++-
+ 1 file changed, 32 insertions(+), 1 deletion(-)
+
+diff --git a/lib/features/player/presentation/now_playing_screen.dart b/lib/features/player/presentation/now_playing_screen.dart
+index 2c16788..e2d214c 100755
+--- a/lib/features/player/presentation/now_playing_screen.dart
++++ b/lib/features/player/presentation/now_playing_screen.dart
+@@ -15,7 +15,9 @@ import '../../../core/ui/common.dart';
+ import '../../../core/ui/share_feedback.dart';
+ import '../../../data/audio/audio_playback_handler.dart';
+ import '../../../data/audio/playback_source.dart';
+-import '../../../main.dart' show audioHandlerProvider;
++import '../../../data/db/app_database.dart' show Track;
++import '../../../main.dart' show audioHandlerProvider, trackRepositoryProvider;
++import '../../music/presentation/track_widgets.dart' show showAddToPlaylist;
+ import '../application/player_providers.dart';
+ import 'live_player_view.dart';
+ 
+@@ -563,6 +565,30 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen> {
+ class QueueSheet extends ConsumerWidget {
+   const QueueSheet({super.key});
+ 
++  static const _trackKey = 'track:';
++
++  /// Library songs of the queue, in queue order, into a new or existing
++  /// playlist. Files outside the library and stations are left out.
++  Future<void> _saveAsPlaylist(
++    BuildContext context,
++    WidgetRef ref,
++    List<MediaItem> items,
++  ) async {
++    final repo = ref.read(trackRepositoryProvider);
++    final tracks = <Track>[];
++    for (final it in items) {
++      if (!it.id.startsWith(_trackKey)) continue;
++      final t = await repo.byPath(it.id.substring(_trackKey.length));
++      if (t != null) tracks.add(t);
++    }
++    if (!context.mounted) return;
++    if (tracks.isEmpty) {
++      showSnack(context, 'Only songs in your library can go in a playlist');
++      return;
++    }
++    await showAddToPlaylist(context, ref, tracks);
++  }
++
+   @override
+   Widget build(BuildContext context, WidgetRef ref) {
+     final items =
+@@ -582,6 +608,11 @@ class QueueSheet extends ConsumerWidget {
+                 style: Theme.of(context).textTheme.titleMedium,
+               ),
+               const Spacer(),
++              if (items.any((it) => it.id.startsWith(_trackKey)))
++                TextButton(
++                  onPressed: () => _saveAsPlaylist(context, ref, items),
++                  child: const Text('Save as playlist'),
++                ),
+               if (items.isNotEmpty)
+                 TextButton(
+                   onPressed: () async {
+-- 
+2.34.1
+

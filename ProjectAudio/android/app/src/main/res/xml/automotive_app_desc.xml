@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Declares ProjectAudio as an Android Auto media app. The browse tree and
+     playback come from audio_service's MediaBrowserService (the AudioService
+     entry in AndroidManifest.xml), which forwards to AudioPlaybackHandler. -->
+<automotiveApp>
+    <uses name="media" />
+</automotiveApp>

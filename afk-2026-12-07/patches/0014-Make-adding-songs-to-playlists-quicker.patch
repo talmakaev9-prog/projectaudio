@@ -1,0 +1,612 @@
+From 5ee7399a011745dae91eda5b814dbbdc0b0a1125 Mon Sep 17 00:00:00 2001
+From: afk <afk@local>
+Date: Mon, 7 Dec 2026 22:48:02 +0000
+Subject: [PATCH 14/15] Make adding songs to playlists quicker
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Adding a song meant ⋮ → Add to playlist → pick, one song at a time, with
+no sign of what a playlist already held. Now:
+- song menus have a one-tap "Add to <last playlist>";
+- the picker lists the last-used playlist first, shows song counts and
+  ticks playlists that already have the songs, and never adds duplicates;
+- a playlist has Add songs: search the library and tick several at once;
+- Now Playing has a Playlist button for the current song.
+---
+ lib/core/services/prefs_service.dart          |   1 +
+ lib/data/repositories/track_repository.dart   |   9 +
+ .../music/application/music_providers.dart    |  16 ++
+ .../presentation/music_detail_screens.dart    | 163 ++++++++++++-
+ .../music/presentation/track_widgets.dart     | 218 ++++++++++++------
+ .../presentation/now_playing_screen.dart      |  18 ++
+ test/repositories_test.dart                   |  14 ++
+ 7 files changed, 360 insertions(+), 79 deletions(-)
+
+diff --git a/lib/core/services/prefs_service.dart b/lib/core/services/prefs_service.dart
+index ef543ac..5b859a9 100755
+--- a/lib/core/services/prefs_service.dart
++++ b/lib/core/services/prefs_service.dart
+@@ -22,6 +22,7 @@ class PrefsService {
+   static const kRecordingFormat = 'recording_format';
+   static const kQueueKeys = 'queue_keys'; // playback-source keys
+   static const kQueueIndex = 'queue_index';
++  static const kLastPlaylistId = 'last_playlist_id';
+ 
+   /// Set once the device Music/Download folders were added to the scan list
+   /// (so a folder the user removes is not re-added on the next scan).
+diff --git a/lib/data/repositories/track_repository.dart b/lib/data/repositories/track_repository.dart
+index 907db63..768d080 100755
+--- a/lib/data/repositories/track_repository.dart
++++ b/lib/data/repositories/track_repository.dart
+@@ -233,6 +233,15 @@ class TrackRepository {
+     _db.playlists,
+   )..orderBy([(t) => OrderingTerm.asc(t.name)])).get();
+ 
++  /// Track ids in each playlist (for "already in it" marks).
++  Future<Map<int, Set<int>>> playlistMembership() async {
++    final out = <int, Set<int>>{};
++    for (final i in await _db.select(_db.playlistItems).get()) {
++      (out[i.playlistId] ??= <int>{}).add(i.trackId);
++    }
++    return out;
++  }
++
+   Future<void> addToPlaylist(int playlistId, int trackId) async {
+     final existing =
+         await (_db.select(_db.playlistItems)..where(
+diff --git a/lib/features/music/application/music_providers.dart b/lib/features/music/application/music_providers.dart
+index 4870521..fbb9b94 100755
+--- a/lib/features/music/application/music_providers.dart
++++ b/lib/features/music/application/music_providers.dart
+@@ -24,6 +24,22 @@ final playlistsProvider = StreamProvider<List<Playlist>>(
+   (ref) => ref.watch(trackRepositoryProvider).watchPlaylists(),
+ );
+ 
++/// The playlist songs were last added to, offered first and as a one-tap
++/// "Add to …" in song menus.
++final lastPlaylistIdProvider = StateProvider<int?>((ref) {
++  final id = ref
++      .watch(prefsProvider)
++      .getInt(PrefsService.kLastPlaylistId, fallback: -1);
++  return id < 0 ? null : id;
++});
++
++final lastPlaylistProvider = Provider<Playlist?>((ref) {
++  final id = ref.watch(lastPlaylistIdProvider);
++  if (id == null) return null;
++  final all = ref.watch(playlistsProvider).valueOrNull ?? const <Playlist>[];
++  return all.where((pl) => pl.id == id).firstOrNull;
++});
++
+ final playlistTracksProvider = StreamProvider.family<List<Track>, int>(
+   (ref, id) => ref.watch(trackRepositoryProvider).watchPlaylistTracks(id),
+ );
+diff --git a/lib/features/music/presentation/music_detail_screens.dart b/lib/features/music/presentation/music_detail_screens.dart
+index 9575087..ec56578 100755
+--- a/lib/features/music/presentation/music_detail_screens.dart
++++ b/lib/features/music/presentation/music_detail_screens.dart
+@@ -94,11 +94,19 @@ class TrackListScreen extends ConsumerWidget {
+   }
+ }
+ 
+-/// Playlist: play, reorder (drag), remove songs, rename, delete.
++/// Playlist: play, add songs, reorder (drag), remove songs, rename, delete.
+ class PlaylistScreen extends ConsumerWidget {
+   const PlaylistScreen({super.key, required this.playlist});
+   final Playlist playlist;
+ 
++  void _addSongs(BuildContext context, String name) => Navigator.of(context)
++      .push(
++        MaterialPageRoute<void>(
++          builder: (_) =>
++              AddSongsScreen(playlistId: playlist.id, playlistName: name),
++        ),
++      );
++
+   @override
+   Widget build(BuildContext context, WidgetRef ref) {
+     final repo = ref.read(trackRepositoryProvider);
+@@ -117,6 +125,11 @@ class PlaylistScreen extends ConsumerWidget {
+       appBar: AppBar(
+         title: Text(name),
+         actions: [
++          IconButton(
++            tooltip: 'Add songs',
++            icon: const Icon(Icons.playlist_add),
++            onPressed: () => _addSongs(context, name),
++          ),
+           Builder(
+             builder: (buttonContext) => IconButton(
+               tooltip: 'Share playlist',
+@@ -171,10 +184,14 @@ class PlaylistScreen extends ConsumerWidget {
+         error: (e, _) => ErrorState(message: '$e'),
+         data: (list) {
+           if (list.isEmpty) {
+-            return const EmptyState(
++            return EmptyState(
+               icon: Icons.playlist_add,
+               title: 'Empty playlist',
+-              message: 'Use "Add to playlist" from a song\'s menu.',
++              message:
++                  'Pick songs from your library, or use "Add to playlist" '
++                  'from any song\'s menu.',
++              actionLabel: 'Add songs',
++              onAction: () => _addSongs(context, name),
+             );
+           }
+           return Column(
+@@ -215,6 +232,146 @@ class PlaylistScreen extends ConsumerWidget {
+ }
+ 
+ /// Folders scanned for music in addition to the app's own folders.
++/// Library songs with check boxes and search, to add several to a
++/// playlist at once. Songs already in it are shown ticked.
++class AddSongsScreen extends ConsumerStatefulWidget {
++  const AddSongsScreen({
++    super.key,
++    required this.playlistId,
++    required this.playlistName,
++  });
++
++  final int playlistId;
++  final String playlistName;
++
++  @override
++  ConsumerState<AddSongsScreen> createState() => _AddSongsScreenState();
++}
++
++class _AddSongsScreenState extends ConsumerState<AddSongsScreen> {
++  final _search = TextEditingController();
++  final _picked = <int>{};
++  String _query = '';
++
++  @override
++  void dispose() {
++    _search.dispose();
++    super.dispose();
++  }
++
++  static bool _matches(Track t, String q) =>
++      q.isEmpty ||
++      trackTitle(t).toLowerCase().contains(q) ||
++      (t.artist?.toLowerCase().contains(q) ?? false) ||
++      (t.album?.toLowerCase().contains(q) ?? false);
++
++  Future<void> _add(List<Track> tracks) async {
++    await addTracksToPlaylist(
++      context,
++      ref,
++      tracks,
++      widget.playlistId,
++      widget.playlistName,
++    );
++    if (mounted) Navigator.pop(context);
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    final all = ref.watch(tracksProvider).valueOrNull;
++    final inPlaylist = {
++      for (final t
++          in ref.watch(playlistTracksProvider(widget.playlistId)).valueOrNull ??
++              const <Track>[])
++        t.id,
++    };
++    final q = _query.trim().toLowerCase();
++    final shown = [
++      for (final t in all ?? const <Track>[])
++        if (_matches(t, q)) t,
++    ];
++    final picked = [
++      for (final t in all ?? const <Track>[])
++        if (_picked.contains(t.id)) t,
++    ];
++
++    return Scaffold(
++      appBar: AppBar(
++        title: Text('Add to "${widget.playlistName}"'),
++        bottom: PreferredSize(
++          preferredSize: const Size.fromHeight(60),
++          child: Padding(
++            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
++            child: TextField(
++              controller: _search,
++              onChanged: (v) => setState(() => _query = v),
++              textInputAction: TextInputAction.search,
++              decoration: InputDecoration(
++                isDense: true,
++                filled: true,
++                hintText: 'Search songs, artists, albums',
++                prefixIcon: const Icon(Icons.search),
++                border: OutlineInputBorder(
++                  borderRadius: BorderRadius.circular(28),
++                  borderSide: BorderSide.none,
++                ),
++              ),
++            ),
++          ),
++        ),
++      ),
++      body: all == null
++          ? centeredSpinner
++          : shown.isEmpty
++          ? const EmptyState(icon: Icons.search_off, title: 'No songs found')
++          : ListView.builder(
++              itemCount: shown.length,
++              itemBuilder: (context, i) {
++                final t = shown[i];
++                final already = inPlaylist.contains(t.id);
++                return CheckboxListTile(
++                  value: already || _picked.contains(t.id),
++                  onChanged: already
++                      ? null
++                      : (v) => setState(
++                          () => v == true
++                              ? _picked.add(t.id)
++                              : _picked.remove(t.id),
++                        ),
++                  secondary: Artwork(source: t.coverPath, size: 40),
++                  title: Text(
++                    trackTitle(t),
++                    maxLines: 1,
++                    overflow: TextOverflow.ellipsis,
++                  ),
++                  subtitle: Text(
++                    already
++                        ? 'Already in the playlist'
++                        : t.artist ?? 'Unknown artist',
++                    maxLines: 1,
++                    overflow: TextOverflow.ellipsis,
++                  ),
++                );
++              },
++            ),
++      bottomNavigationBar: SafeArea(
++        child: Padding(
++          padding: const EdgeInsets.all(12),
++          child: FilledButton.icon(
++            onPressed: picked.isEmpty ? null : () => _add(picked),
++            icon: const Icon(Icons.playlist_add),
++            label: Text(
++              picked.isEmpty
++                  ? 'Tick the songs to add'
++                  : 'Add ${songCount(picked.length)}',
++            ),
++          ),
++        ),
++      ),
++    );
++  }
++}
++
+ class ScanFoldersScreen extends ConsumerStatefulWidget {
+   const ScanFoldersScreen({super.key});
+ 
+diff --git a/lib/features/music/presentation/track_widgets.dart b/lib/features/music/presentation/track_widgets.dart
+index 233d464..5197883 100755
+--- a/lib/features/music/presentation/track_widgets.dart
++++ b/lib/features/music/presentation/track_widgets.dart
+@@ -5,12 +5,14 @@ library;
+ import 'package:flutter/material.dart';
+ import 'package:flutter_riverpod/flutter_riverpod.dart';
+ 
++import '../../../core/services/prefs_service.dart';
+ import '../../../core/share/share_content.dart';
+ import '../../../core/ui/action_menu.dart';
+ import '../../../core/ui/common.dart';
+ import '../../../core/ui/share_feedback.dart';
+ import '../../../data/db/app_database.dart';
+-import '../../../main.dart' show audioHandlerProvider, trackRepositoryProvider;
++import '../../../main.dart'
++    show audioHandlerProvider, prefsProvider, trackRepositoryProvider;
+ import '../../files/presentation/delete_with_undo.dart';
+ import '../../player/application/player_providers.dart';
+ import '../application/music_providers.dart';
+@@ -70,38 +72,47 @@ List<ItemAction> trackActions(
+   WidgetRef ref,
+   Track track, {
+   List<ItemAction> extra = const [],
+-}) => [
+-  ItemAction(Icons.playlist_play, 'Play next', () async {
+-    await playTracksNext(ref, [track]);
+-    if (context.mounted) showSnack(context, 'Playing next');
+-  }),
+-  ItemAction(Icons.queue_music, 'Add to queue', () async {
+-    await enqueueTracks(ref, [track]);
+-    if (context.mounted) showSnack(context, 'Added to queue');
+-  }),
+-  ItemAction(
+-    Icons.playlist_add,
+-    'Add to playlist',
+-    () => showAddToPlaylist(context, ref, [track]),
+-  ),
+-  ItemAction(
+-    Icons.share_outlined,
+-    'Share',
+-    () => shareWithFeedback(context, shareTracks([track])),
+-  ),
+-  ItemAction(
+-    Icons.info_outline,
+-    'Details',
+-    () => TrackTile.showInfo(context, track),
+-  ),
+-  ...extra,
+-  ItemAction(
+-    Icons.delete_outline,
+-    'Delete from device',
+-    () => deleteTracks(context, ref, [track]),
+-    destructive: true,
+-  ),
+-];
++}) {
++  final last = ref.read(lastPlaylistProvider);
++  return [
++    ItemAction(Icons.playlist_play, 'Play next', () async {
++      await playTracksNext(ref, [track]);
++      if (context.mounted) showSnack(context, 'Playing next');
++    }),
++    ItemAction(Icons.queue_music, 'Add to queue', () async {
++      await enqueueTracks(ref, [track]);
++      if (context.mounted) showSnack(context, 'Added to queue');
++    }),
++    if (last != null)
++      ItemAction(
++        Icons.playlist_add_check,
++        'Add to "${last.name}"',
++        () => addTracksToPlaylist(context, ref, [track], last.id, last.name),
++      ),
++    ItemAction(
++      Icons.playlist_add,
++      'Add to playlist…',
++      () => showAddToPlaylist(context, ref, [track]),
++    ),
++    ItemAction(
++      Icons.share_outlined,
++      'Share',
++      () => shareWithFeedback(context, shareTracks([track])),
++    ),
++    ItemAction(
++      Icons.info_outline,
++      'Details',
++      () => TrackTile.showInfo(context, track),
++    ),
++    ...extra,
++    ItemAction(
++      Icons.delete_outline,
++      'Delete from device',
++      () => deleteTracks(context, ref, [track]),
++      destructive: true,
++    ),
++  ];
++}
+ 
+ class TrackTile extends ConsumerWidget {
+   const TrackTile({
+@@ -255,64 +266,119 @@ Future<void> showAddToPlaylist(
+ ) async {
+   if (tracks.isEmpty) return;
+   final repo = ref.read(trackRepositoryProvider);
+-  final playlists = await repo.playlists();
++  final members = await repo.playlistMembership();
++  final lastId = ref.read(lastPlaylistIdProvider);
++  // The playlist used last comes first; the rest by name.
++  final byName = await repo.playlists();
++  final playlists = [
++    ...byName.where((pl) => pl.id == lastId),
++    ...byName.where((pl) => pl.id != lastId),
++  ];
+   if (!context.mounted) return;
++  final ids = {for (final t in tracks) t.id};
++
++  Widget playlistTile(BuildContext ctx, Playlist pl) {
++    final inIt = members[pl.id] ?? const <int>{};
++    final all = inIt.containsAll(ids);
++    return ListTile(
++      leading: Icon(pl.id == lastId ? Icons.history : Icons.queue_music),
++      title: Text(pl.name),
++      subtitle: Text(
++        all
++            ? '${songCount(inIt.length)} · already in it'
++            : songCount(inIt.length),
++      ),
++      trailing: all ? const Icon(Icons.check) : null,
++      onTap: () => Navigator.pop(ctx, pl.id),
++    );
++  }
++
+   final picked = await showModalBottomSheet<int>(
+     context: context,
+     showDragHandle: true,
++    isScrollControlled: true,
+     builder: (ctx) => SafeArea(
+-      child: ListView(
+-        shrinkWrap: true,
+-        children: [
+-          Padding(
+-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+-            child: Text(
+-              'Add ${songCount(tracks.length)} to…',
+-              style: Theme.of(ctx).textTheme.titleMedium,
++      child: ConstrainedBox(
++        constraints: BoxConstraints(
++          maxHeight: MediaQuery.sizeOf(ctx).height * 0.7,
++        ),
++        child: ListView(
++          shrinkWrap: true,
++          children: [
++            Padding(
++              padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
++              child: Text(
++                'Add ${songCount(tracks.length)} to…',
++                style: Theme.of(ctx).textTheme.titleMedium,
++              ),
+             ),
+-          ),
+-          ListTile(
+-            leading: const Icon(Icons.add),
+-            title: const Text('New playlist'),
+-            onTap: () => Navigator.pop(ctx, -1),
+-          ),
+-          for (final pl in playlists)
+             ListTile(
+-              leading: const Icon(Icons.queue_music),
+-              title: Text(pl.name),
+-              onTap: () => Navigator.pop(ctx, pl.id),
++              leading: const Icon(Icons.add),
++              title: const Text('New playlist'),
++              onTap: () => Navigator.pop(ctx, -1),
+             ),
+-        ],
++            for (final pl in playlists) playlistTile(ctx, pl),
++          ],
++        ),
+       ),
+     ),
+   );
+   if (picked == null || !context.mounted) return;
+-  var playlistId = picked;
+-  var playlistName =
+-      playlists.where((p) => p.id == picked).firstOrNull?.name ?? '';
+-  if (picked == -1) {
+-    final name = await textInputDialog(
+-      context,
+-      title: 'New playlist',
+-      hint: 'Name',
+-      confirmLabel: 'Create',
+-    );
+-    if (name == null) return;
+-    try {
+-      playlistId = await repo.createPlaylist(name);
+-      playlistName = name;
+-    } catch (_) {
+-      if (context.mounted)
+-        showSnack(context, 'A playlist named "$name" exists');
+-      return;
+-    }
++  if (picked != -1) {
++    final pl = playlists.firstWhere((p) => p.id == picked);
++    await addTracksToPlaylist(context, ref, tracks, pl.id, pl.name);
++    return;
+   }
+-  for (final t in tracks) {
+-    await repo.addToPlaylist(playlistId, t.id);
++  final name = await textInputDialog(
++    context,
++    title: 'New playlist',
++    hint: 'Name',
++    confirmLabel: 'Create',
++  );
++  if (name == null || !context.mounted) return;
++  final int playlistId;
++  try {
++    playlistId = await repo.createPlaylist(name);
++  } catch (_) {
++    if (context.mounted) showSnack(context, 'A playlist named "$name" exists');
++    return;
+   }
+-  if (context.mounted) {
+-    showSnack(context, 'Added ${songCount(tracks.length)} to "$playlistName"');
++  if (!context.mounted) return;
++  await addTracksToPlaylist(context, ref, tracks, playlistId, name);
++}
++
++/// Adds [tracks] (skipping songs already there) and remembers the playlist
++/// for the one-tap "Add to …" in song menus.
++Future<void> addTracksToPlaylist(
++  BuildContext context,
++  WidgetRef ref,
++  List<Track> tracks,
++  int playlistId,
++  String playlistName,
++) async {
++  final repo = ref.read(trackRepositoryProvider);
++  final members = await repo.playlistMembership();
++  final already = members[playlistId] ?? const <int>{};
++  final added = [
++    for (final t in tracks)
++      if (!already.contains(t.id)) t,
++  ];
++  for (final t in added) {
++    await repo.addToPlaylist(playlistId, t.id);
+   }
++  ref.read(lastPlaylistIdProvider.notifier).state = playlistId;
++  await ref
++      .read(prefsProvider)
++      .setInt(PrefsService.kLastPlaylistId, playlistId);
++  if (!context.mounted) return;
++  showSnack(
++    context,
++    added.isEmpty
++        ? (tracks.length == 1
++              ? 'Already in "$playlistName"'
++              : 'All already in "$playlistName"')
++        : 'Added ${songCount(added.length)} to "$playlistName"',
++  );
+ }
+ 
+ /// "Play all" + "Shuffle" buttons above a track list.
+diff --git a/lib/features/player/presentation/now_playing_screen.dart b/lib/features/player/presentation/now_playing_screen.dart
+index e2d214c..06df91b 100755
+--- a/lib/features/player/presentation/now_playing_screen.dart
++++ b/lib/features/player/presentation/now_playing_screen.dart
+@@ -174,6 +174,18 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen> {
+     }
+   }
+ 
++  Future<void> _addCurrentToPlaylist(String key) async {
++    final track = await ref
++        .read(trackRepositoryProvider)
++        .byPath(key.substring('track:'.length));
++    if (!mounted) return;
++    if (track == null) {
++      showSnack(context, 'Only songs in your library can go in a playlist');
++      return;
++    }
++    await showAddToPlaylist(context, ref, [track]);
++  }
++
+   /// "End of episode" / "End of track" for the current item.
+   String get _endOfItemLabel =>
+       _handler.current?.kind == PlaybackKind.episode
+@@ -516,6 +528,12 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen> {
+                                 : 'Sleep timer',
+                           ),
+                         ),
++                        if (item.id.startsWith('track:'))
++                          TextButton.icon(
++                            onPressed: () => _addCurrentToPlaylist(item.id),
++                            icon: const Icon(Icons.playlist_add),
++                            label: const Text('Playlist'),
++                          ),
+                         Builder(
+                           builder: (buttonContext) => TextButton.icon(
+                             onPressed: () => _shareCurrent(buttonContext),
+diff --git a/test/repositories_test.dart b/test/repositories_test.dart
+index 9d0f0bb..a704164 100755
+--- a/test/repositories_test.dart
++++ b/test/repositories_test.dart
+@@ -121,6 +121,20 @@ void main() {
+       await tracks.deletePlaylist(plId);
+       expect(await tracks.playlists(), isEmpty);
+     });
++
++    test('playlist membership by playlist', () async {
++      await tracks.upsertTracks(['/music/1.mp3', '/music/2.mp3']);
++      final all = await tracks.getAll();
++      final a = await tracks.createPlaylist('A');
++      final b = await tracks.createPlaylist('B');
++      await tracks.addToPlaylist(a, all[0].id);
++      await tracks.addToPlaylist(a, all[1].id);
++      await tracks.addToPlaylist(b, all[1].id);
++
++      final m = await tracks.playlistMembership();
++      expect(m[a], {all[0].id, all[1].id});
++      expect(m[b], {all[1].id});
++    });
+   });
+ 
+   group('StationRepository', () {
+-- 
+2.34.1
+
